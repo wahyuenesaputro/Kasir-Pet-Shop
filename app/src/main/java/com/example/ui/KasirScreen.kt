@@ -1,5 +1,9 @@
 package com.example.ui
 
+import android.content.Intent
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.fadeIn
@@ -52,8 +56,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -69,6 +75,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -76,6 +83,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.model.formatQuantity
 import com.example.model.formatRupiah
+import com.example.utils.MutationPdfExporter
 import androidx.compose.foundation.layout.navigationBarsPadding
 import com.example.ui.components.AddCustomItemDialog
 import com.example.ui.components.AdjustBalanceDialog
@@ -99,7 +107,16 @@ fun KasirScreen(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
+    val context = LocalContext.current
     var currentMainTab by remember { mutableIntStateOf(0) } // 0: Dashboard, 1: Kasir, 2: Katalog CRUD, 3: Riwayat Penjualan
+
+    val createPdfLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/pdf")
+    ) { uri ->
+        if (uri != null) {
+            viewModel.exportHistoryPdfToUri(uri)
+        }
+    }
 
     val categories = listOf(
         Pair("Semua", "🔍 Semua"),
@@ -114,6 +131,38 @@ fun KasirScreen(
         uiState.successMessage?.let {
             snackbarHostState.showSnackbar(it)
             viewModel.clearMessages()
+        }
+    }
+
+    LaunchedEffect(uiState.errorMessage, uiState.isPaymentDialogOpen) {
+        if (!uiState.isPaymentDialogOpen) {
+            uiState.errorMessage?.let {
+                snackbarHostState.showSnackbar(it)
+                viewModel.clearMessages()
+            }
+        }
+    }
+
+    LaunchedEffect(uiState.exportedPdfNotice) {
+        uiState.exportedPdfNotice?.let { notice ->
+            val res = snackbarHostState.showSnackbar(
+                message = notice.message,
+                actionLabel = "Bagikan",
+                duration = SnackbarDuration.Long
+            )
+            if (res == SnackbarResult.ActionPerformed) {
+                runCatching {
+                    val uri = Uri.parse(notice.uriString)
+                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = "application/pdf"
+                        putExtra(Intent.EXTRA_STREAM, uri)
+                        putExtra(Intent.EXTRA_SUBJECT, notice.fileName)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    context.startActivity(Intent.createChooser(shareIntent, "Bagikan Laporan PDF"))
+                }
+            }
+            viewModel.clearExportedPdfNotice()
         }
     }
 
@@ -236,16 +285,25 @@ fun KasirScreen(
                             )
                         }
                         3 -> {
-                            // Tab 3: Tampilan Riwayat Penjualan & Omset
+                            // Tab 3: Tampilan Riwayat Penjualan & Download Laporan PDF
                             HistoryScreen(
                                 todaySummary = uiState.displayTodaySummary,
                                 transactions = uiState.filteredHistoryTransactions,
                                 searchQuery = uiState.historySearchQuery,
-                                isTodayOnly = uiState.historyFilterTodayOnly,
+                                selectedPeriod = uiState.historyPeriodFilter,
+                                reportSummary = uiState.historyReportSummary,
                                 isLoading = uiState.isLoadingRecent,
+                                isExportingPdf = uiState.isExportingPdf,
                                 onSearchQueryChange = { viewModel.updateHistorySearchQuery(it) },
-                                onFilterTodayToggle = { viewModel.setHistoryFilterTodayOnly(it) },
+                                onPeriodSelected = { viewModel.setHistoryPeriodFilter(it) },
                                 onRefresh = { viewModel.loadRecent() },
+                                onDownloadPdf = {
+                                    if (viewModel.needsLegacyCreateDocumentForPdf()) {
+                                        createPdfLauncher.launch(MutationPdfExporter.buildFileName(uiState.historyPeriodFilter))
+                                    } else {
+                                        viewModel.exportHistoryPdf()
+                                    }
+                                },
                                 onSelectTransaction = { tx -> viewModel.openHistoryDetail(tx) },
                                 onOpenSettings = { viewModel.openSettings() }
                             )

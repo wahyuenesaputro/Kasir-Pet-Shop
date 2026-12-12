@@ -50,6 +50,12 @@ data class SaleTransaction(
     val changeAmount: Double
 )
 
+enum class HistoryPeriodFilter(val label: String, val fileSlug: String) {
+    TODAY("Hari Ini", "Hari_Ini"),
+    THIS_MONTH("Bulan Ini", "Bulan_Ini"),
+    ALL("Semua", "Semua")
+}
+
 data class RecentTransactionSummary(
     val noStruk: String,
     val tanggal: String,
@@ -59,7 +65,9 @@ data class RecentTransactionSummary(
     val total: Double,
     val bayar: Double,
     val kembalian: Double,
-    val items: List<ReceiptItemSummary>
+    val items: List<ReceiptItemSummary>,
+    val tipeMutasi: String = "masuk", // "masuk", "keluar", "sistem"
+    val saldoAkhir: Double? = null
 )
 
 data class ReceiptItemSummary(

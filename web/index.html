@@ -10,16 +10,19 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="Kasir PetShop">
   
-  <!-- Tailwind CSS & Lucide Icons -->
+  <!-- Tailwind CSS, Lucide Icons & jsPDF (Direct PDF Download) -->
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://unpkg.com/lucide@latest"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.8.2/jspdf.plugin.autotable.min.js"></script>
   
   <style>
-    /* Styling cetak thermal 58mm/80mm untuk printer Bluetooth / USB / AirPrint iOS */
+    /* Styling cetak thermal 58mm/80mm & fallback laporan PDF A4 */
     @media print {
-      body * { visibility: hidden; }
-      #receipt-modal-content, #receipt-modal-content * { visibility: visible; }
-      #receipt-modal-content {
+      body:not(.printing-report) * { visibility: hidden; }
+      body:not(.printing-report) #receipt-modal-content,
+      body:not(.printing-report) #receipt-modal-content * { visibility: visible; }
+      body:not(.printing-report) #receipt-modal-content {
         position: absolute;
         left: 0;
         top: 0;
@@ -27,6 +30,18 @@
         margin: 0;
         padding: 0;
         background: white;
+      }
+      body.printing-report * { visibility: hidden; }
+      body.printing-report #mutation-print-area,
+      body.printing-report #mutation-print-area * { visibility: visible; }
+      body.printing-report #mutation-print-area {
+        display: block !important;
+        position: absolute;
+        left: 0;
+        top: 0;
+        width: 100%;
+        background: white;
+        padding: 16px;
       }
       .no-print { display: none !important; }
     }
@@ -397,23 +412,78 @@
       </div>
     </section>
 
-    <!-- SCREEN 4: RIWAYAT PENJUALAN (TABLE / WIDE CARDS DI DESKTOP) -->
-    <section id="screen-riwayat" class="hidden space-y-3.5">
-      <div class="flex items-center justify-between pb-2 border-b border-slate-200">
+    <!-- SCREEN 4: RIWAYAT PENJUALAN & DOWNLOAD LAPORAN PDF -->
+    <section id="screen-riwayat" class="hidden space-y-4">
+      <!-- Header Banner -->
+      <div class="bg-white rounded-2xl p-4 lg:p-5 border border-slate-200 shadow-sm flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
         <div>
-          <h3 class="font-extrabold text-base text-slate-900">Riwayat Mutasi & Transaksi Kas</h3>
-          <p class="text-xs text-slate-500">Tersinkron langsung dengan baris mutasi Google Sheets</p>
+          <div class="flex items-center space-x-2">
+            <div class="w-8 h-8 rounded-lg bg-blue-50 text-blue-600 flex items-center justify-center">
+              <i data-lucide="history" class="w-4 h-4"></i>
+            </div>
+            <h3 class="font-extrabold text-base lg:text-lg text-slate-900">Riwayat Mutasi &amp; Transaksi Kas</h3>
+          </div>
+          <p class="text-xs text-slate-500 mt-1">Tersinkron langsung dengan Google Sheets. Pilih periode lalu unduh laporan resmi PDF.</p>
         </div>
-        <button onclick="loadRecentSales()" class="text-xs font-bold bg-blue-50 text-blue-600 hover:bg-blue-100 py-1.5 px-3 rounded-xl transition flex items-center space-x-1.5">
-          <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>
-          <span>Segarkan</span>
-        </button>
+        <div class="flex items-center space-x-2 flex-wrap gap-y-2">
+          <button onclick="syncHistoryAndRefresh()" id="btn-refresh-history" class="text-xs font-bold bg-slate-100 text-slate-700 hover:bg-slate-200 py-2 px-3.5 rounded-xl transition flex items-center space-x-1.5">
+            <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>
+            <span>Segarkan</span>
+          </button>
+          <button onclick="downloadHistoryPdfReport()" id="btn-download-history-pdf" class="text-xs font-bold bg-blue-600 hover:bg-blue-700 text-white py-2 px-4 rounded-xl shadow-sm transition flex items-center space-x-1.5">
+            <i data-lucide="file-down" class="w-4 h-4"></i>
+            <span>Download PDF</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Filter Periode & Pencarian -->
+      <div class="flex flex-col md:flex-row md:items-center justify-between gap-3">
+        <div class="flex items-center space-x-2 overflow-x-auto no-scrollbar py-0.5" id="history-period-chips">
+          <button onclick="setHistoryPeriodFilter('today')" id="hist-period-today" class="whitespace-nowrap py-1.5 px-3.5 rounded-xl text-xs font-bold transition bg-white border border-slate-200 text-slate-600 hover:bg-slate-50">
+            Hari Ini
+          </button>
+          <button onclick="setHistoryPeriodFilter('month')" id="hist-period-month" class="whitespace-nowrap py-1.5 px-3.5 rounded-xl text-xs font-bold transition bg-white border border-slate-200 text-slate-600 hover:bg-slate-50">
+            Bulan Ini
+          </button>
+          <button onclick="setHistoryPeriodFilter('all')" id="hist-period-all" class="whitespace-nowrap py-1.5 px-3.5 rounded-xl text-xs font-bold transition bg-blue-600 text-white shadow-sm ring-2 ring-blue-200">
+            Semua Periode
+          </button>
+        </div>
+
+        <div class="relative flex-1 md:max-w-xs">
+          <i data-lucide="search" class="w-4 h-4 absolute left-3.5 top-2.5 text-slate-400"></i>
+          <input type="text" id="history-search-input" oninput="loadRecentSales()" placeholder="Cari nota, keterangan, metode..." class="w-full pl-9 pr-4 py-2 bg-white rounded-xl border border-slate-200 text-xs focus:outline-none focus:ring-2 focus:ring-blue-600 shadow-sm">
+        </div>
+      </div>
+
+      <!-- Kartu Ringkasan Mutasi Periode -->
+      <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        <div class="bg-white rounded-2xl p-3.5 border border-slate-200 shadow-sm">
+          <span class="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">Catatan Mutasi</span>
+          <span class="text-lg font-black text-slate-900 mt-1 block" id="history-summary-count">0</span>
+        </div>
+        <div class="bg-white rounded-2xl p-3.5 border border-emerald-200/80 shadow-sm">
+          <span class="text-[10px] font-bold text-emerald-700 uppercase tracking-wider block">Total Masuk (+)</span>
+          <span class="text-lg font-black text-emerald-700 mt-1 block" id="history-summary-masuk">Rp 0</span>
+        </div>
+        <div class="bg-white rounded-2xl p-3.5 border border-rose-200/80 shadow-sm">
+          <span class="text-[10px] font-bold text-rose-700 uppercase tracking-wider block">Total Keluar (-)</span>
+          <span class="text-lg font-black text-rose-600 mt-1 block" id="history-summary-keluar">Rp 0</span>
+        </div>
+        <div class="bg-white rounded-2xl p-3.5 border border-blue-200/80 shadow-sm">
+          <span class="text-[10px] font-bold text-blue-700 uppercase tracking-wider block">Saldo Kas Akhir</span>
+          <span class="text-lg font-black text-blue-700 mt-1 block" id="history-summary-saldo">Rp 0</span>
+        </div>
       </div>
 
       <div id="history-list" class="space-y-2.5">
         <!-- Rendered via JS -->
       </div>
     </section>
+
+    <!-- Area Cetak Fallback PDF Laporan (Hidden kecuali saat print fallback) -->
+    <div id="mutation-print-area" class="hidden"></div>
 
   </main>
 

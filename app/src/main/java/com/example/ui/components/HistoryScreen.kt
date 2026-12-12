@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -21,14 +22,18 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.CalendarToday
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Receipt
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.TrendingUp
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -50,25 +55,31 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.model.HistoryPeriodFilter
 import com.example.model.RecentTransactionSummary
 import com.example.model.TodaySalesSummary
 import com.example.model.formatQuantity
 import com.example.model.formatRupiah
 import com.example.ui.theme.NeoCobaltSecondary
 import com.example.ui.theme.NeoSapphirePrimary
+import com.example.utils.HistoryReportSummary
 
 @Composable
 fun HistoryScreen(
     todaySummary: TodaySalesSummary,
     transactions: List<RecentTransactionSummary>,
     searchQuery: String,
-    isTodayOnly: Boolean,
+    selectedPeriod: HistoryPeriodFilter,
+    reportSummary: HistoryReportSummary,
     isLoading: Boolean,
+    isExportingPdf: Boolean,
     onSearchQueryChange: (String) -> Unit,
-    onFilterTodayToggle: (Boolean) -> Unit,
+    onPeriodSelected: (HistoryPeriodFilter) -> Unit,
     onRefresh: () -> Unit,
+    onDownloadPdf: () -> Unit,
     onSelectTransaction: (RecentTransactionSummary) -> Unit,
     onOpenSettings: () -> Unit
 ) {
@@ -77,7 +88,7 @@ fun HistoryScreen(
             .fillMaxSize()
             .padding(horizontal = 16.dp, vertical = 6.dp)
     ) {
-        // Kartu Ringkasan Penjualan Hari Ini (Neo-POS Sapphire Gradient)
+        // Kartu Ringkasan Penjualan Hari Ini + Tombol Download PDF (Neo-POS Sapphire Gradient)
         Surface(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(18.dp),
@@ -120,7 +131,7 @@ fun HistoryScreen(
                             }
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = "Penjualan Hari Ini",
+                                text = "Riwayat & Laporan Mutasi",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold,
                                 color = Color.White
@@ -131,7 +142,7 @@ fun HistoryScreen(
                             onClick = onRefresh,
                             enabled = !isLoading,
                             modifier = Modifier
-                                .size(34.dp)
+                                .size(40.dp)
                                 .testTag("refresh_history_button")
                         ) {
                             if (isLoading) {
@@ -151,7 +162,7 @@ fun HistoryScreen(
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(12.dp))
+                    Spacer(modifier = Modifier.height(10.dp))
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -160,7 +171,7 @@ fun HistoryScreen(
                     ) {
                         Column {
                             Text(
-                                text = "Total Omset Hari Ini",
+                                text = "Total Omset Hari Ini (${todaySummary.todayCount} Transaksi)",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = Color.White.copy(alpha = 0.85f)
                             )
@@ -170,21 +181,42 @@ fun HistoryScreen(
                                 style = MaterialTheme.typography.headlineMedium,
                                 fontWeight = FontWeight.ExtraBold,
                                 color = Color.White,
-                                fontSize = 24.sp
+                                fontSize = 22.sp
                             )
                         }
 
-                        Surface(
+                        Button(
+                            onClick = onDownloadPdf,
+                            enabled = transactions.isNotEmpty() && !isExportingPdf,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Color.White,
+                                contentColor = NeoSapphirePrimary,
+                                disabledContainerColor = Color.White.copy(alpha = 0.45f),
+                                disabledContentColor = NeoSapphirePrimary.copy(alpha = 0.6f)
+                            ),
                             shape = RoundedCornerShape(12.dp),
-                            color = Color.White.copy(alpha = 0.22f)
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("download_history_pdf_button")
                         ) {
-                            Text(
-                                text = "${todaySummary.todayCount} Transaksi",
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                color = Color.White,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 12.sp
-                            )
+                            if (isExportingPdf) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = NeoSapphirePrimary
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Membuat...", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Default.PictureAsPdf,
+                                    contentDescription = "Download laporan PDF",
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Download PDF", fontWeight = FontWeight.ExtraBold, fontSize = 12.sp)
+                            }
                         }
                     }
                 }
@@ -193,7 +225,7 @@ fun HistoryScreen(
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        // Input Pencarian Nota / Nama Pembeli
+        // Input Pencarian Nota / Keterangan / Metode
         Surface(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(14.dp),
@@ -208,7 +240,7 @@ fun HistoryScreen(
                     .testTag("search_history_input"),
                 placeholder = {
                     Text(
-                        "Cari nomor nota, pembeli, produk...",
+                        "Cari nomor nota, keterangan, metode...",
                         fontSize = 13.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
                     )
@@ -239,7 +271,7 @@ fun HistoryScreen(
 
         Spacer(modifier = Modifier.height(8.dp))
 
-        // Filter Chips: Semua vs Hari Ini
+        // Filter Chips Periode: Hari Ini, Bulan Ini, Semua
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -247,24 +279,15 @@ fun HistoryScreen(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // Filter Semua Transaksi
             FilterChip(
-                selected = !isTodayOnly,
-                onClick = { onFilterTodayToggle(false) },
-                label = { Text("Semua Transaksi", fontWeight = if (!isTodayOnly) FontWeight.Bold else FontWeight.Normal) },
-                colors = FilterChipDefaults.filterChipColors(
-                    selectedContainerColor = MaterialTheme.colorScheme.primary,
-                    selectedLabelColor = MaterialTheme.colorScheme.onPrimary
-                ),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.testTag("filter_all_history")
-            )
-
-            // Filter Transaksi Hari Ini
-            FilterChip(
-                selected = isTodayOnly,
-                onClick = { onFilterTodayToggle(true) },
-                label = { Text("Hari Ini Saja", fontWeight = if (isTodayOnly) FontWeight.Bold else FontWeight.Normal) },
+                selected = selectedPeriod == HistoryPeriodFilter.TODAY,
+                onClick = { onPeriodSelected(HistoryPeriodFilter.TODAY) },
+                label = {
+                    Text(
+                        "Hari Ini",
+                        fontWeight = if (selectedPeriod == HistoryPeriodFilter.TODAY) FontWeight.Bold else FontWeight.Normal
+                    )
+                },
                 leadingIcon = {
                     Icon(
                         imageVector = Icons.Default.CalendarToday,
@@ -274,16 +297,89 @@ fun HistoryScreen(
                 },
                 colors = FilterChipDefaults.filterChipColors(
                     selectedContainerColor = MaterialTheme.colorScheme.primary,
-                    selectedLabelColor = MaterialTheme.colorScheme.onPrimary
+                    selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                    selectedLeadingIconColor = MaterialTheme.colorScheme.onPrimary
                 ),
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.testTag("filter_today_history")
+            )
+
+            FilterChip(
+                selected = selectedPeriod == HistoryPeriodFilter.THIS_MONTH,
+                onClick = { onPeriodSelected(HistoryPeriodFilter.THIS_MONTH) },
+                label = {
+                    Text(
+                        "Bulan Ini",
+                        fontWeight = if (selectedPeriod == HistoryPeriodFilter.THIS_MONTH) FontWeight.Bold else FontWeight.Normal
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Default.CalendarMonth,
+                        contentDescription = null,
+                        modifier = Modifier.size(15.dp)
+                    )
+                },
+                colors = FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = MaterialTheme.colorScheme.primary,
+                    selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                    selectedLeadingIconColor = MaterialTheme.colorScheme.onPrimary
+                ),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.testTag("filter_month_history")
+            )
+
+            FilterChip(
+                selected = selectedPeriod == HistoryPeriodFilter.ALL,
+                onClick = { onPeriodSelected(HistoryPeriodFilter.ALL) },
+                label = {
+                    Text(
+                        "Semua Periode",
+                        fontWeight = if (selectedPeriod == HistoryPeriodFilter.ALL) FontWeight.Bold else FontWeight.Normal
+                    )
+                },
+                colors = FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = MaterialTheme.colorScheme.primary,
+                    selectedLabelColor = MaterialTheme.colorScheme.onPrimary
+                ),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.testTag("filter_all_history")
+            )
+        }
+
+        Spacer(modifier = Modifier.height(6.dp))
+
+        // Bilah Ringkasan Mutasi Periode (Catatan, Masuk, Keluar, Saldo Akhir)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            SummaryMetricChip(
+                label = "Masuk (+)",
+                value = formatRupiah(reportSummary.totalMasuk),
+                accentColor = Color(0xFF047857),
+                bgColor = Color(0xFFECFDF5),
+                modifier = Modifier.weight(1f)
+            )
+            SummaryMetricChip(
+                label = "Keluar (-)",
+                value = formatRupiah(reportSummary.totalKeluar),
+                accentColor = Color(0xFFBE123C),
+                bgColor = Color(0xFFFFF1F2),
+                modifier = Modifier.weight(1f)
+            )
+            SummaryMetricChip(
+                label = "Saldo Akhir (${reportSummary.count})",
+                value = formatRupiah(reportSummary.saldoAkhir),
+                accentColor = NeoSapphirePrimary,
+                bgColor = Color(0xFFEFF6FF),
+                modifier = Modifier.weight(1f)
             )
         }
 
         Spacer(modifier = Modifier.height(8.dp))
 
-        // Konten Daftar Riwayat Transaksi
+        // Konten Daftar Riwayat Transaksi & Mutasi
         if (isLoading && transactions.isEmpty()) {
             Box(
                 modifier = Modifier
@@ -316,12 +412,12 @@ fun HistoryScreen(
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        text = if (searchQuery.isNotBlank() || isTodayOnly) "Tidak Ada Transaksi Sesuai Filter" else "Belum Ada Transaksi",
+                        text = if (searchQuery.isNotBlank() || selectedPeriod != HistoryPeriodFilter.ALL) "Tidak Ada Mutasi Sesuai Filter" else "Belum Ada Riwayat Mutasi",
                         fontWeight = FontWeight.Bold,
                         style = MaterialTheme.typography.titleMedium
                     )
                     Text(
-                        text = if (searchQuery.isNotBlank()) "Coba kata kunci lain atau nonaktifkan filter hari ini." else "Transaksi kasir yang diproses akan tersimpan ke Google Spreadsheet.",
+                        text = if (searchQuery.isNotBlank() || selectedPeriod != HistoryPeriodFilter.ALL) "Coba pilih periode 'Semua Periode' atau ubah kata kunci pencarian." else "Transaksi kasir yang diproses akan tersimpan ke Google Spreadsheet.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -349,10 +445,58 @@ fun HistoryScreen(
 }
 
 @Composable
+private fun SummaryMetricChip(
+    label: String,
+    value: String,
+    accentColor: Color,
+    bgColor: Color,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(12.dp),
+        color = bgColor,
+        border = BorderStroke(0.7.dp, accentColor.copy(alpha = 0.25f))
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)) {
+            Text(
+                text = label,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                color = accentColor.copy(alpha = 0.85f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = value,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.ExtraBold,
+                color = accentColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
 private fun HistoryItemCard(
     tx: RecentTransactionSummary,
     onClick: () -> Unit
 ) {
+    val isKeluar = tx.tipeMutasi.equals("keluar", ignoreCase = true)
+    val isMasuk = tx.tipeMutasi.equals("masuk", ignoreCase = true)
+    val amountColor = when {
+        isKeluar -> Color(0xFFBE123C)
+        isMasuk -> Color(0xFF047857)
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val amountPrefix = when {
+        isKeluar -> "- "
+        isMasuk -> "+ "
+        else -> ""
+    }
+
     Card(
         modifier = Modifier
             .fillMaxWidth()
@@ -368,19 +512,37 @@ private fun HistoryItemCard(
                 .fillMaxWidth()
                 .padding(14.dp)
         ) {
-            // Baris 1: No Struk & Badge Metode Bayar
+            // Baris 1: No Struk, Tipe Mutasi & Badge Metode Bayar
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = tx.noStruk,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = FontFamily.Monospace,
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.primary
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(
+                        text = tx.noStruk,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = amountColor.copy(alpha = 0.1f)
+                    ) {
+                        Text(
+                            text = if (isKeluar) "Keluar" else if (isMasuk) "Masuk" else "Sistem",
+                            color = amountColor,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
 
                 val methodColor = when (tx.metodeBayar.uppercase()) {
                     "TUNAI" -> MaterialTheme.colorScheme.primary
@@ -456,13 +618,16 @@ private fun HistoryItemCard(
                                     style = MaterialTheme.typography.bodySmall,
                                     fontWeight = FontWeight.Normal,
                                     maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f)
                                 )
-                                Text(
-                                    text = "${formatQuantity(item.jumlah)} ${item.satuan}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
+                                if (!item.satuan.equals("trx", ignoreCase = true)) {
+                                    Text(
+                                        text = "${formatQuantity(item.jumlah)} ${item.satuan}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
                             }
                         }
 
@@ -481,7 +646,7 @@ private fun HistoryItemCard(
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            // Baris 4: Total & Aksi Lihat Rincian
+            // Baris 4: Total, Saldo Akhir & Aksi Lihat Rincian
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -489,15 +654,15 @@ private fun HistoryItemCard(
             ) {
                 Column {
                     Text(
-                        text = "Total Penjualan",
+                        text = tx.saldoAkhir?.let { "Saldo: ${formatRupiah(it)}" } ?: "Nominal Mutasi",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Text(
-                        text = formatRupiah(tx.total),
+                        text = "$amountPrefix${formatRupiah(tx.total)}",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.ExtraBold,
-                        color = MaterialTheme.colorScheme.primary,
+                        color = amountColor,
                         fontSize = 17.sp
                     )
                 }

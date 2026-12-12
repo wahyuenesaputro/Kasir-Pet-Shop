@@ -12,6 +12,7 @@ let katalogSelectedCategory = "Semua";
 let currentPaymentMethod = "Tunai";
 let activeReceipt = null;
 let currentMutationType = "add"; // 'add', 'withdraw', 'set'
+let historyPeriodFilter = "all"; // 'today', 'month', 'all'
 let currentBalance = Number(localStorage.getItem("petshop_current_balance")) || 0;
 const DEFAULT_APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbxsJKPwgaCtZJ0PzZ4uIFd77jneCkeqmsAlB1sXREPKr1c_4BRCVVoyb8pHFNMVgVWdIg/exec";
 
@@ -1464,6 +1465,7 @@ function closeReceiptModal() {
 // SIMPAN & AMBIL RIWAYAT LOCAL
 function saveLocalSale(tx, tanggal, jam) {
   const history = JSON.parse(localStorage.getItem("petshop_local_sales") || "[]");
+  const projectedBalance = (Number(currentBalance) || 0) + (Number(tx.totalAmount) || 0);
   history.unshift({
     noStruk: tx.receiptNumber,
     tanggal: tanggal,
@@ -1471,45 +1473,397 @@ function saveLocalSale(tx, tanggal, jam) {
     total: tx.totalAmount,
     metodeBayar: tx.paymentMethod,
     productSummary: tx.productNamesSummary,
-    totalQty: tx.totalItems
+    totalQty: tx.totalItems,
+    tipeMutasi: "masuk",
+    kategori: "Penjualan",
+    saldoAkhir: projectedBalance
   });
-  localStorage.setItem("petshop_local_sales", JSON.stringify(history.slice(0, 50)));
+  localStorage.setItem("petshop_local_sales", JSON.stringify(history.slice(0, 500)));
+}
+
+function getTodayDateString() {
+  const now = new Date();
+  const pad = n => String(n).padStart(2, "0");
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+}
+
+function getThisMonthPrefix() {
+  const now = new Date();
+  const pad = n => String(n).padStart(2, "0");
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}`;
+}
+
+function normalizeHistoryItem(h) {
+  const total = Number(h.total) || 0;
+  const metode = String(h.metodeBayar || "Tunai");
+  const summary = String(h.productSummary || "-");
+  const isSaldoAwal = summary.toLowerCase().includes("saldo awal") && total === 0;
+  let tipe = h.tipeMutasi;
+  if (!tipe) {
+    if (isSaldoAwal) tipe = "sistem";
+    else if (metode.toLowerCase().includes("tarik") || metode.toLowerCase().includes("kurang")) tipe = "keluar";
+    else tipe = "masuk";
+  }
+  return {
+    noStruk: h.noStruk || "-",
+    tanggal: String(h.tanggal || "-").trim(),
+    jam: String(h.jam || "-").trim(),
+    total: total,
+    metodeBayar: metode,
+    productSummary: summary,
+    totalQty: Number(h.totalQty) || 1,
+    tipeMutasi: tipe,
+    kategori: h.kategori || (summary.toLowerCase().includes("saldo") || summary.toLowerCase().includes("modal") || summary.toLowerCase().includes("tarik") ? "Mutasi Kas" : "Penjualan"),
+    saldoAkhir: Number(h.saldoAkhir)
+  };
+}
+
+function setHistoryPeriodFilter(period) {
+  historyPeriodFilter = period || "all";
+  ["today", "month", "all"].forEach(p => {
+    const btn = document.getElementById(`hist-period-${p}`);
+    if (!btn) return;
+    if (p === historyPeriodFilter) {
+      btn.className = "whitespace-nowrap py-1.5 px-3.5 rounded-xl text-xs font-bold transition bg-blue-600 text-white shadow-sm ring-2 ring-blue-200";
+    } else {
+      btn.className = "whitespace-nowrap py-1.5 px-3.5 rounded-xl text-xs font-bold transition bg-white border border-slate-200 text-slate-600 hover:bg-slate-50";
+    }
+  });
+  loadRecentSales();
+}
+
+function getFilteredHistoryRecords() {
+  const raw = JSON.parse(localStorage.getItem("petshop_local_sales") || "[]");
+  const normalized = raw.map(normalizeHistoryItem);
+  const todayStr = getTodayDateString();
+  const monthPrefix = getThisMonthPrefix();
+  const searchInput = document.getElementById("history-search-input");
+  const q = searchInput ? searchInput.value.trim().toLowerCase() : "";
+
+  return normalized.filter(h => {
+    let matchPeriod = true;
+    if (historyPeriodFilter === "today") {
+      matchPeriod = h.tanggal.startsWith(todayStr) || h.noStruk.includes(todayStr.replace(/-/g, ""));
+    } else if (historyPeriodFilter === "month") {
+      matchPeriod = h.tanggal.startsWith(monthPrefix) || h.noStruk.includes(monthPrefix.replace(/-/g, ""));
+    }
+    if (!matchPeriod) return false;
+
+    if (!q) return true;
+    return h.noStruk.toLowerCase().includes(q) ||
+      h.productSummary.toLowerCase().includes(q) ||
+      h.metodeBayar.toLowerCase().includes(q) ||
+      h.tanggal.toLowerCase().includes(q);
+  });
+}
+
+function calculateHistoryReportStats(records) {
+  let totalMasuk = 0;
+  let totalKeluar = 0;
+  records.forEach(r => {
+    if (r.tipeMutasi === "masuk") totalMasuk += r.total;
+    else if (r.tipeMutasi === "keluar") totalKeluar += r.total;
+  });
+  const latestWithSaldo = records.find(r => !isNaN(r.saldoAkhir) && r.saldoAkhir >= 0);
+  const saldoAkhir = latestWithSaldo ? latestWithSaldo.saldoAkhir : currentBalance;
+  return {
+    count: records.length,
+    totalMasuk,
+    totalKeluar,
+    netMutasi: totalMasuk - totalKeluar,
+    saldoAkhir
+  };
 }
 
 function loadRecentSales() {
   const container = document.getElementById("history-list");
   if (!container) return;
-  const history = JSON.parse(localStorage.getItem("petshop_local_sales") || "[]");
 
-  if (history.length === 0) {
+  const filtered = getFilteredHistoryRecords();
+  const stats = calculateHistoryReportStats(filtered);
+
+  const countEl = document.getElementById("history-summary-count");
+  if (countEl) countEl.innerText = String(stats.count);
+  const masukEl = document.getElementById("history-summary-masuk");
+  if (masukEl) masukEl.innerText = formatRupiah(stats.totalMasuk);
+  const keluarEl = document.getElementById("history-summary-keluar");
+  if (keluarEl) keluarEl.innerText = formatRupiah(stats.totalKeluar);
+  const saldoEl = document.getElementById("history-summary-saldo");
+  if (saldoEl) saldoEl.innerText = formatRupiah(stats.saldoAkhir);
+
+  const pdfBtn = document.getElementById("btn-download-history-pdf");
+  if (pdfBtn) {
+    pdfBtn.disabled = filtered.length === 0;
+    pdfBtn.className = filtered.length === 0
+      ? "text-xs font-bold bg-slate-200 text-slate-400 py-2 px-4 rounded-xl cursor-not-allowed flex items-center space-x-1.5"
+      : "text-xs font-bold bg-blue-600 hover:bg-blue-700 text-white py-2 px-4 rounded-xl shadow-sm transition flex items-center space-x-1.5";
+  }
+
+  if (filtered.length === 0) {
     container.innerHTML = `
-      <div class="py-16 text-center text-slate-400 text-xs">
+      <div class="py-16 text-center text-slate-400 text-xs bg-white rounded-2xl border border-slate-200">
         <i data-lucide="history" class="w-10 h-10 mx-auto stroke-1 text-slate-300 mb-2"></i>
-        <p class="font-bold">Belum ada riwayat transaksi</p>
-        <p class="text-[11px] text-slate-400">Transaksi baru akan otomatis tersimpan di sini dan Google Sheets</p>
+        <p class="font-bold text-slate-600">Tidak ada riwayat mutasi untuk filter ini</p>
+        <p class="text-[11px] text-slate-400 mt-1">Coba pilih periode lain atau tekan Segarkan untuk sinkronisasi Google Sheets.</p>
       </div>
     `;
     if (window.lucide) lucide.createIcons();
     return;
   }
 
-  container.innerHTML = history.map(h => `
-    <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm space-y-1.5 hover:border-slate-300 transition">
-      <div class="flex justify-between items-center text-xs">
-        <span class="font-bold text-slate-800 text-sm">${h.noStruk}</span>
+  container.innerHTML = filtered.map(h => {
+    const isMasuk = h.tipeMutasi === "masuk";
+    const isKeluar = h.tipeMutasi === "keluar";
+    const amountColor = isKeluar ? "text-rose-600" : (isMasuk ? "text-emerald-700" : "text-slate-600");
+    const amountPrefix = isKeluar ? "- " : (isMasuk ? "+ " : "");
+    const typeBadge = isKeluar
+      ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-50 text-rose-700 border border-rose-200">Keluar (-)</span>`
+      : (isMasuk
+        ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">Masuk (+)</span>`
+        : `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-slate-600 border border-slate-200">Sistem</span>`);
+
+    return `
+    <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm space-y-2 hover:border-slate-300 transition">
+      <div class="flex flex-wrap justify-between items-center gap-2 text-xs">
+        <div class="flex items-center space-x-2">
+          <span class="font-bold font-mono text-slate-800 text-sm">${h.noStruk}</span>
+          ${typeBadge}
+        </div>
         <span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold ${h.metodeBayar === 'QRIS' ? 'bg-emerald-100 text-emerald-800' : 'bg-blue-100 text-blue-800'}">${h.metodeBayar}</span>
       </div>
-      <p class="text-xs text-slate-600 line-clamp-2 leading-relaxed">${h.productSummary || '-'}</p>
-      <div class="flex justify-between items-center pt-2 border-t border-slate-100 text-xs">
+      <p class="text-xs text-slate-600 leading-relaxed">${h.productSummary || '-'}</p>
+      <div class="flex flex-wrap justify-between items-center gap-2 pt-2 border-t border-slate-100 text-xs">
         <span class="text-slate-400 text-[11px] flex items-center space-x-1">
           <i data-lucide="clock" class="w-3.5 h-3.5"></i>
           <span>${h.tanggal} ${h.jam}</span>
         </span>
-        <span class="font-black text-blue-700 text-sm">${formatRupiah(h.total)}</span>
+        <div class="flex items-center space-x-3">
+          ${!isNaN(h.saldoAkhir) ? `<span class="text-[11px] text-slate-500">Saldo: <strong class="text-slate-700">${formatRupiah(h.saldoAkhir)}</strong></span>` : ''}
+          <span class="font-black ${amountColor} text-sm">${amountPrefix}${formatRupiah(h.total)}</span>
+        </div>
       </div>
     </div>
-  `).join("");
+  `;
+  }).join("");
   if (window.lucide) lucide.createIcons();
+}
+
+async function syncHistoryAndRefresh() {
+  const btn = document.getElementById("btn-refresh-history");
+  if (btn) {
+    btn.disabled = true;
+    btn.innerHTML = `<i data-lucide="loader-2" class="w-3.5 h-3.5 animate-spin"></i><span>Memuat...</span>`;
+    if (window.lucide) lucide.createIcons();
+  }
+  await syncData();
+  loadRecentSales();
+  if (btn) {
+    btn.disabled = false;
+    btn.innerHTML = `<i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i><span>Segarkan</span>`;
+    if (window.lucide) lucide.createIcons();
+  }
+}
+
+function getPeriodDisplayLabel(period) {
+  if (period === "today") return `Hari Ini (${getTodayDateString()})`;
+  if (period === "month") return `Bulan Ini (${getThisMonthPrefix()})`;
+  return "Semua Periode";
+}
+
+function downloadHistoryPdfReport() {
+  const records = getFilteredHistoryRecords();
+  if (records.length === 0) {
+    alert("Tidak ada data mutasi pada periode yang dipilih untuk didownload.");
+    return;
+  }
+
+  const stats = calculateHistoryReportStats(records);
+  const periodLabel = getPeriodDisplayLabel(historyPeriodFilter);
+  const searchInput = document.getElementById("history-search-input");
+  const searchQuery = searchInput ? searchInput.value.trim() : "";
+
+  const now = new Date();
+  const pad = n => String(n).padStart(2, "0");
+  const printDate = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
+  const fileDate = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}`;
+  const periodSlug = historyPeriodFilter === "today" ? "Hari_Ini" : (historyPeriodFilter === "month" ? "Bulan_Ini" : "Semua");
+  const filename = `Laporan_Mutasi_Kas_${periodSlug}_${fileDate}.pdf`;
+
+  const btn = document.getElementById("btn-download-history-pdf");
+  if (btn) {
+    btn.disabled = true;
+    btn.innerHTML = `<i data-lucide="loader-2" class="w-4 h-4 animate-spin"></i><span>Membuat PDF...</span>`;
+    if (window.lucide) lucide.createIcons();
+  }
+
+  try {
+    if (window.jspdf && window.jspdf.jsPDF && typeof window.jspdf.jsPDF.API?.autoTable === "function") {
+      const { jsPDF } = window.jspdf;
+      const doc = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
+
+      // Header Kop Laporan
+      doc.setFillColor(30, 64, 175); // Deep Sapphire Blue
+      doc.rect(0, 0, 210, 28, "F");
+
+      doc.setTextColor(255, 255, 255);
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(16);
+      doc.text("KASIR PET SHOP", 14, 12);
+
+      doc.setFont("helvetica", "normal");
+      doc.setFontSize(10);
+      doc.text("Laporan Resmi Riwayat Mutasi & Transaksi Kas", 14, 18.5);
+      doc.setFontSize(8.5);
+      doc.text(`Periode: ${periodLabel}${searchQuery ? `  |  Filter: "${searchQuery}"` : ""}`, 14, 24);
+      doc.text(`Dicetak: ${printDate}`, 196, 24, { align: "right" });
+
+      // Kotak Ringkasan 4 Metrik
+      const summaryY = 34;
+      const boxW = 43.5;
+      const boxes = [
+        { label: "JUMLAH CATATAN", val: `${stats.count} Transaksi`, bg: [248, 250, 252], border: [203, 213, 225], color: [15, 23, 42] },
+        { label: "TOTAL MASUK (+)", val: formatRupiah(stats.totalMasuk), bg: [236, 253, 245], border: [167, 243, 208], color: [4, 120, 87] },
+        { label: "TOTAL KELUAR (-)", val: formatRupiah(stats.totalKeluar), bg: [255, 241, 242], border: [254, 205, 211], color: [190, 18, 60] },
+        { label: "SALDO KAS AKHIR", val: formatRupiah(stats.saldoAkhir), bg: [239, 246, 255], border: [191, 219, 254], color: [29, 78, 216] }
+      ];
+
+      boxes.forEach((b, idx) => {
+        const x = 14 + idx * (boxW + 2.6);
+        doc.setFillColor(...b.bg);
+        doc.setDrawColor(...b.border);
+        doc.roundedRect(x, summaryY, boxW, 16, 2, 2, "FD");
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(7);
+        doc.setTextColor(100, 116, 139);
+        doc.text(b.label, x + 3, summaryY + 5.5);
+        doc.setFontSize(10);
+        doc.setTextColor(...b.color);
+        doc.text(b.val, x + 3, summaryY + 12.5);
+      });
+
+      // Tabel Data Mutasi
+      const tableBody = records.map((r, idx) => {
+        const masukTxt = r.tipeMutasi === "masuk" ? formatRupiah(r.total) : "-";
+        const keluarTxt = r.tipeMutasi === "keluar" ? formatRupiah(r.total) : "-";
+        const saldoTxt = !isNaN(r.saldoAkhir) ? formatRupiah(r.saldoAkhir) : "-";
+        return [
+          String(idx + 1),
+          `${r.tanggal}\n${r.jam}`,
+          r.noStruk,
+          r.productSummary || "-",
+          masukTxt,
+          keluarTxt,
+          saldoTxt,
+          r.metodeBayar
+        ];
+      });
+
+      doc.autoTable({
+        startY: 55,
+        margin: { left: 14, right: 14, bottom: 18 },
+        head: [["No", "Tanggal & Jam", "No. Struk", "Keterangan / Transaksi", "Masuk (+)", "Keluar (-)", "Saldo Akhir", "Metode"]],
+        body: tableBody,
+        theme: "grid",
+        styles: {
+          font: "helvetica",
+          fontSize: 8,
+          cellPadding: 2.5,
+          textColor: [30, 41, 59],
+          lineColor: [226, 232, 240],
+          lineWidth: 0.2,
+          valign: "middle"
+        },
+        headStyles: {
+          fillColor: [6, 78, 59], // Emerald dark header
+          textColor: [255, 255, 255],
+          fontStyle: "bold",
+          halign: "center",
+          fontSize: 8
+        },
+        alternateRowStyles: {
+          fillColor: [248, 250, 252]
+        },
+        columnStyles: {
+          0: { halign: "center", cellWidth: 9 },
+          1: { halign: "center", cellWidth: 23 },
+          2: { halign: "left", cellWidth: 26, fontStyle: "bold" },
+          3: { halign: "left", cellWidth: 46 },
+          4: { halign: "right", cellWidth: 21, textColor: [4, 120, 87], fontStyle: "bold" },
+          5: { halign: "right", cellWidth: 21, textColor: [190, 18, 60], fontStyle: "bold" },
+          6: { halign: "right", cellWidth: 22, textColor: [29, 78, 216], fontStyle: "bold" },
+          7: { halign: "center", cellWidth: 14 }
+        },
+        didDrawPage: function (data) {
+          const pageCount = doc.internal.getNumberOfPages();
+          doc.setFontSize(8);
+          doc.setTextColor(148, 163, 184);
+          doc.text("Kasir Pet Shop — Laporan Mutasi Kas Otomatis", 14, 289);
+          doc.text(`Halaman ${data.pageNumber} dari ${pageCount}`, 196, 289, { align: "right" });
+        }
+      });
+
+      doc.save(filename);
+    } else {
+      // Fallback cetak A4 bersih via browser jika offline tanpa CDN jsPDF
+      const printArea = document.getElementById("mutation-print-area");
+      if (printArea) {
+        printArea.innerHTML = `
+          <div style="font-family: Arial, sans-serif; color: #0f172a;">
+            <div style="background:#1e40af; color:#fff; padding:14px 18px; border-radius:8px; margin-bottom:14px;">
+              <h2 style="margin:0; font-size:18px;">KASIR PET SHOP — LAPORAN MUTASI KAS</h2>
+              <p style="margin:4px 0 0; font-size:12px;">Periode: ${periodLabel} | Dicetak: ${printDate}</p>
+            </div>
+            <div style="display:flex; gap:10px; margin-bottom:14px; font-size:12px;">
+              <div style="flex:1; padding:8px; border:1px solid #cbd5e1; border-radius:6px;"><strong>Catatan:</strong> ${stats.count}</div>
+              <div style="flex:1; padding:8px; border:1px solid #a7f3d0; border-radius:6px; color:#047857;"><strong>Masuk (+):</strong> ${formatRupiah(stats.totalMasuk)}</div>
+              <div style="flex:1; padding:8px; border:1px solid #fecdd3; border-radius:6px; color:#be123c;"><strong>Keluar (-):</strong> ${formatRupiah(stats.totalKeluar)}</div>
+              <div style="flex:1; padding:8px; border:1px solid #bfdbfe; border-radius:6px; color:#1d4ed8;"><strong>Saldo Akhir:</strong> ${formatRupiah(stats.saldoAkhir)}</div>
+            </div>
+            <table style="width:100%; border-collapse:collapse; font-size:11px;">
+              <thead>
+                <tr style="background:#064e3b; color:#fff;">
+                  <th style="border:1px solid #cbd5e1; padding:6px;">No</th>
+                  <th style="border:1px solid #cbd5e1; padding:6px;">Tanggal & Jam</th>
+                  <th style="border:1px solid #cbd5e1; padding:6px;">No. Struk</th>
+                  <th style="border:1px solid #cbd5e1; padding:6px;">Keterangan</th>
+                  <th style="border:1px solid #cbd5e1; padding:6px;">Masuk (+)</th>
+                  <th style="border:1px solid #cbd5e1; padding:6px;">Keluar (-)</th>
+                  <th style="border:1px solid #cbd5e1; padding:6px;">Saldo Akhir</th>
+                  <th style="border:1px solid #cbd5e1; padding:6px;">Metode</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${records.map((r, i) => `
+                  <tr style="background:${i % 2 === 1 ? '#f8fafc' : '#fff'};">
+                    <td style="border:1px solid #e2e8f0; padding:5px; text-align:center;">${i + 1}</td>
+                    <td style="border:1px solid #e2e8f0; padding:5px;">${r.tanggal} ${r.jam}</td>
+                    <td style="border:1px solid #e2e8f0; padding:5px;">${r.noStruk}</td>
+                    <td style="border:1px solid #e2e8f0; padding:5px;">${r.productSummary}</td>
+                    <td style="border:1px solid #e2e8f0; padding:5px; text-align:right; color:#047857;">${r.tipeMutasi === 'masuk' ? formatRupiah(r.total) : '-'}</td>
+                    <td style="border:1px solid #e2e8f0; padding:5px; text-align:right; color:#be123c;">${r.tipeMutasi === 'keluar' ? formatRupiah(r.total) : '-'}</td>
+                    <td style="border:1px solid #e2e8f0; padding:5px; text-align:right; color:#1d4ed8;">${!isNaN(r.saldoAkhir) ? formatRupiah(r.saldoAkhir) : '-'}</td>
+                    <td style="border:1px solid #e2e8f0; padding:5px; text-align:center;">${r.metodeBayar}</td>
+                  </tr>
+                `).join("")}
+              </tbody>
+            </table>
+          </div>
+        `;
+        document.body.classList.add("printing-report");
+        window.print();
+        setTimeout(() => document.body.classList.remove("printing-report"), 500);
+      }
+    }
+  } catch (err) {
+    console.error("Gagal membuat PDF:", err);
+    alert("Gagal membuat file PDF: " + err.message);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.innerHTML = `<i data-lucide="file-down" class="w-4 h-4"></i><span>Download PDF</span>`;
+      if (window.lucide) lucide.createIcons();
+    }
+  }
 }
 
 // DASHBOARD METRICS
@@ -1819,8 +2173,32 @@ async function executeBalanceMutation() {
     btn.innerText = "Mencatat ke Spreadsheet...";
   }
 
+  const prevBalance = currentBalance;
   currentBalance = newBal;
   localStorage.setItem("petshop_current_balance", currentBalance);
+
+  // Catat ke riwayat mutasi lokal agar langsung terlihat dan bisa dicetak ke PDF
+  const nowMut = new Date();
+  const padM = n => String(n).padStart(2, "0");
+  const tglM = `${nowMut.getFullYear()}-${padM(nowMut.getMonth() + 1)}-${padM(nowMut.getDate())}`;
+  const jamM = `${padM(nowMut.getHours())}:${padM(nowMut.getMinutes())}:${padM(nowMut.getSeconds())}`;
+  const isWithdraw = currentMutationType === 'withdraw' || (currentMutationType === 'set' && newBal < prevBalance);
+  const deltaAmt = currentMutationType === 'set' ? Math.abs(newBal - prevBalance) : amt;
+  const localMut = JSON.parse(localStorage.getItem("petshop_local_sales") || "[]");
+  localMut.unshift({
+    noStruk: `MUT-${tglM.replace(/-/g, "")}-${jamM.replace(/:/g, "")}`,
+    tanggal: tglM,
+    jam: jamM,
+    total: deltaAmt,
+    metodeBayar: currentMutationType === 'add' ? "Kas Toko (Tambah)" : (currentMutationType === 'withdraw' ? "Kas Toko (Tarik)" : "Koreksi Saldo"),
+    productSummary: reason,
+    totalQty: 1,
+    tipeMutasi: isWithdraw ? "keluar" : "masuk",
+    kategori: "Mutasi Kas",
+    saldoAkhir: newBal
+  });
+  localStorage.setItem("petshop_local_sales", JSON.stringify(localMut.slice(0, 500)));
+
   updateDashboard();
 
   const salesUrl = getSalesUrl();
@@ -1941,10 +2319,10 @@ async function syncData() {
     }
   }
 
-  // 2. Ambil Saldo Kas & Riwayat Terakhir dari Google Spreadsheet Penjualan
+  // 2. Ambil Saldo Kas & Riwayat Lengkap dari Google Spreadsheet Penjualan
   if (sUrl) {
     try {
-      const resSales = await fetch(`${sUrl}?action=recent&t=${Date.now()}`);
+      const resSales = await fetch(`${sUrl}?action=recent&all=1&t=${Date.now()}`);
       const dataSales = await resSales.json();
       if (dataSales && dataSales.currentBalance !== undefined && dataSales.currentBalance !== null) {
         currentBalance = Number(dataSales.currentBalance) || 0;
@@ -1955,16 +2333,22 @@ async function syncData() {
         const formatted = dataSales.recentTransactions.map(tx => {
           let prodSummary = "-";
           if (Array.isArray(tx.items) && tx.items.length > 0) {
-            prodSummary = tx.items.map(i => `${i.namaProduk} (${formatQty(i.jumlah || 1, normalizeSatuan(i.satuan))})`).join(", ");
+            prodSummary = tx.items.map(i => {
+              const qtyLabel = i.satuan && i.satuan !== "trx" ? ` (${formatQty(i.jumlah || 1, normalizeSatuan(i.satuan))})` : "";
+              return `${i.namaProduk}${qtyLabel}`;
+            }).join(", ");
           }
           return {
             noStruk: tx.noStruk,
             tanggal: tx.tanggal,
             jam: tx.jam,
-            total: tx.total || 0,
+            total: Number(tx.total) || 0,
             metodeBayar: tx.metodeBayar || "Tunai",
             productSummary: prodSummary,
-            totalQty: Array.isArray(tx.items) ? tx.items.reduce((acc, cur) => acc + (cur.jumlah || 1), 0) : 1
+            totalQty: Array.isArray(tx.items) ? tx.items.reduce((acc, cur) => acc + (cur.jumlah || 1), 0) : 1,
+            tipeMutasi: tx.tipeMutasi || (Number(tx.total) === 0 ? "sistem" : "masuk"),
+            kategori: (Array.isArray(tx.items) && tx.items[0]?.kategori) ? tx.items[0].kategori : "Penjualan",
+            saldoAkhir: tx.saldoAkhir !== undefined ? Number(tx.saldoAkhir) : undefined
           };
         });
         localStorage.setItem("petshop_local_sales", JSON.stringify(formatted));
@@ -2026,7 +2410,8 @@ function doGet(e) {
     var ss = SpreadsheetApp.getActiveSpreadsheet();
     return jsonResponse(deleteProductFromSheets(ss, e.parameter || {}));
   } else if (action === "recent" || action === "balance" || action === "get_balance") {
-    return getRecentSalesJson();
+    var showAll = (e && e.parameter && (e.parameter.all === "1" || e.parameter.all === "true"));
+    return getRecentSalesJson(showAll);
   } else if (action === "setup_data_baru" || action === "isi_pakan_baru" || action === "buat_spreadsheet_baru" || action === "reset_data_baru") {
     var resultMsg = buatSpreadsheetDataPakanBaru();
     return jsonResponse({ success: true, message: resultMsg });
@@ -3396,7 +3781,7 @@ function getLastCashBalance(sh) {
   return 0;
 }
 
-function getRecentSalesJson() {
+function getRecentSalesJson(showAll) {
   try {
     var ss = SpreadsheetApp.getActiveSpreadsheet();
     var sheet = ensureSalesSheetWithHeaders(ss);
@@ -3462,7 +3847,7 @@ function getRecentSalesJson() {
         bayar: nominalTrx,
         kembalian: 0,
         total: nominalTrx,
-        tipeMutasi: masuk > 0 ? "masuk" : "keluar",
+        tipeMutasi: masuk > 0 ? "masuk" : (keluar > 0 ? "keluar" : "sistem"),
         saldoAkhir: currentBalance,
         items: [{
           kategori: isMutationNote ? "Mutasi Kas" : "Penjualan",
@@ -3475,7 +3860,7 @@ function getRecentSalesJson() {
       });
     }
 
-    var limitedRecent = recent.slice(-30).reverse();
+    var limitedRecent = showAll ? recent.slice().reverse() : recent.slice(-100).reverse();
 
     return jsonResponse({
       success: true,

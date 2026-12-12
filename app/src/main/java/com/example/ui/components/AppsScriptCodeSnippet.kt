@@ -47,7 +47,8 @@ function doGet(e) {
     var ss = SpreadsheetApp.getActiveSpreadsheet();
     return jsonResponse(deleteProductFromSheets(ss, e.parameter || {}));
   } else if (action === "recent" || action === "balance" || action === "get_balance") {
-    return getRecentSalesJson();
+    var showAll = (e && e.parameter && (e.parameter.all === "1" || e.parameter.all === "true"));
+    return getRecentSalesJson(showAll);
   } else if (action === "setup_data_baru" || action === "isi_pakan_baru" || action === "buat_spreadsheet_baru" || action === "reset_data_baru") {
     var resultMsg = buatSpreadsheetDataPakanBaru();
     return jsonResponse({ success: true, message: resultMsg });
@@ -1417,7 +1418,7 @@ function getLastCashBalance(sh) {
   return 0;
 }
 
-function getRecentSalesJson() {
+function getRecentSalesJson(showAll) {
   try {
     var ss = SpreadsheetApp.getActiveSpreadsheet();
     var sheet = ensureSalesSheetWithHeaders(ss);
@@ -1483,7 +1484,7 @@ function getRecentSalesJson() {
         bayar: nominalTrx,
         kembalian: 0,
         total: nominalTrx,
-        tipeMutasi: masuk > 0 ? "masuk" : "keluar",
+        tipeMutasi: masuk > 0 ? "masuk" : (keluar > 0 ? "keluar" : "sistem"),
         saldoAkhir: currentBalance,
         items: [{
           kategori: isMutationNote ? "Mutasi Kas" : "Penjualan",
@@ -1496,7 +1497,7 @@ function getRecentSalesJson() {
       });
     }
 
-    var limitedRecent = recent.slice(-30).reverse();
+    var limitedRecent = showAll ? recent.slice().reverse() : recent.slice(-100).reverse();
 
     return jsonResponse({
       success: true,

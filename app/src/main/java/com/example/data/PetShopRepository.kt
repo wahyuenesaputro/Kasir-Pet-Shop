@@ -236,7 +236,7 @@ class PetShopRepository {
         }
 
         try {
-            val fullUrl = if (url.contains("?")) "$url&action=recent" else "$url?action=recent"
+            val fullUrl = if (url.contains("?")) "$url&action=recent&all=1" else "$url?action=recent&all=1"
             val request = Request.Builder()
                 .url(fullUrl)
                 .get()
@@ -278,6 +278,18 @@ class PetShopRepository {
                         )
                     }
 
+                    val totalVal = txObj.optDouble("total", 0.0)
+                    val firstSummary = items.firstOrNull()?.namaProduk.orEmpty()
+                    val rawTipe = txObj.optString("tipeMutasi", "")
+                    val resolvedTipe = when {
+                        rawTipe.isNotBlank() && !(totalVal == 0.0 && firstSummary.contains("saldo awal", ignoreCase = true)) -> rawTipe
+                        totalVal == 0.0 && firstSummary.contains("saldo awal", ignoreCase = true) -> "sistem"
+                        else -> "masuk"
+                    }
+                    val parsedSaldo = if (txObj.has("saldoAkhir") && !txObj.isNull("saldoAkhir")) {
+                        txObj.optDouble("saldoAkhir")
+                    } else null
+
                     recentList.add(
                         RecentTransactionSummary(
                             noStruk = txObj.optString("noStruk", "-"),
@@ -285,10 +297,12 @@ class PetShopRepository {
                             jam = txObj.optString("jam", "-"),
                             namaPembeli = txObj.optString("namaPembeli", "-"),
                             metodeBayar = txObj.optString("metodeBayar", "Tunai"),
-                            total = txObj.optDouble("total", 0.0),
+                            total = totalVal,
                             bayar = txObj.optDouble("bayar", 0.0),
                             kembalian = txObj.optDouble("kembalian", 0.0),
-                            items = items
+                            items = items,
+                            tipeMutasi = resolvedTipe,
+                            saldoAkhir = parsedSaldo
                         )
                     )
                 }

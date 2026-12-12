@@ -1,18 +1,24 @@
 package com.example.ui
 
 import android.app.Application
+import android.net.Uri
+import android.os.Build
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.PetShopPrefs
 import com.example.data.PetShopRepository
 import com.example.data.SampleCatalog
 import com.example.model.CartItem
+import com.example.model.HistoryPeriodFilter
 import com.example.model.Product
 import com.example.model.ReceiptItemSummary
 import com.example.model.RecentTransactionSummary
 import com.example.model.SaleTransaction
 import com.example.model.TodaySalesSummary
 import com.example.model.formatRupiah
+import com.example.utils.HistoryReportSummary
+import com.example.utils.MutationPdfExporter
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -20,9 +26,17 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+data class ExportedPdfNotice(
+    val uriString: String,
+    val fileName: String,
+    val message: String,
+    val savedToDownloads: Boolean
+)
 
 data class KasirUiState(
     val products: List<Product> = emptyList(),
@@ -51,6 +65,9 @@ data class KasirUiState(
     val isAddCustomItemDialogOpen: Boolean = false,
     val historySearchQuery: String = "",
     val historyFilterTodayOnly: Boolean = false,
+    val historyPeriodFilter: HistoryPeriodFilter = HistoryPeriodFilter.ALL,
+    val isExportingPdf: Boolean = false,
+    val exportedPdfNotice: ExportedPdfNotice? = null,
     val selectedHistoryDetail: RecentTransactionSummary? = null,
     val isAddProductDialogOpen: Boolean = false,
     val productToEditCrud: Product? = null,
@@ -108,10 +125,11 @@ data class KasirUiState(
 
     val filteredHistoryTransactions: List<RecentTransactionSummary>
         get() {
-            val list = if (historyFilterTodayOnly) {
-                recentTransactions.filter { isTodayTransaction(it.tanggal, it.noStruk) }
-            } else {
-                recentTransactions
+            val activePeriod = if (historyFilterTodayOnly) HistoryPeriodFilter.TODAY else historyPeriodFilter
+            val list = when (activePeriod) {
+                HistoryPeriodFilter.TODAY -> recentTransactions.filter { isTodayTransaction(it.tanggal, it.noStruk) }
+                HistoryPeriodFilter.THIS_MONTH -> recentTransactions.filter { isThisMonthTransaction(it.tanggal, it.noStruk) }
+                HistoryPeriodFilter.ALL -> recentTransactions
             }
 
             if (historySearchQuery.isBlank()) {
@@ -120,10 +138,15 @@ data class KasirUiState(
             val q = historySearchQuery.trim().lowercase(Locale.ROOT)
             return list.filter {
                 it.noStruk.lowercase(Locale.ROOT).contains(q) ||
-                it.namaPembeli.lowercase(Locale.ROOT).contains(q) ||
-                it.items.any { item -> item.namaProduk.lowercase(Locale.ROOT).contains(q) }
+                    it.namaPembeli.lowercase(Locale.ROOT).contains(q) ||
+                    it.metodeBayar.lowercase(Locale.ROOT).contains(q) ||
+                    it.tanggal.lowercase(Locale.ROOT).contains(q) ||
+                    it.items.any { item -> item.namaProduk.lowercase(Locale.ROOT).contains(q) }
             }
         }
+
+    val historyReportSummary: HistoryReportSummary
+        get() = MutationPdfExporter.calculateSummary(filteredHistoryTransactions, currentBalance)
 
     val unpricedProductsCount: Int
         get() = products.count { !it.isSellable }
@@ -160,6 +183,27 @@ fun isTodayTransaction(tanggalStr: String, noStruk: String): Boolean {
         return true
     }
 
+    return false
+}
+
+fun isThisMonthTransaction(tanggalStr: String, noStruk: String): Boolean {
+    val now = Date()
+    val monthIso = SimpleDateFormat("yyyy-MM", Locale.getDefault()).format(now) // e.g. 2026-12
+    val monthCompact = SimpleDateFormat("yyyyMM", Locale.getDefault()).format(now) // e.g. 202612
+    val monthSlash = SimpleDateFormat("MM/yyyy", Locale.getDefault()).format(now) // 12/2026
+    val monthShort = SimpleDateFormat("MMM", Locale.US).format(now)
+    val yearStr = SimpleDateFormat("yyyy", Locale.getDefault()).format(now)
+
+    val tgl = tanggalStr.trim()
+    if (tgl.startsWith(monthIso) || tgl.contains(monthIso) || tgl.contains(monthSlash)) {
+        return true
+    }
+    if (tgl.contains(monthShort, ignoreCase = true) && tgl.contains(yearStr)) {
+        return true
+    }
+    if (noStruk.isNotBlank() && noStruk.contains(monthCompact)) {
+        return true
+    }
     return false
 }
 
@@ -695,7 +739,7 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun toRecentSummary(sale: SaleTransaction): RecentTransactionSummary {
+    private fun toRecentSummary(sale: SaleTransaction, projectedBalance: Double? = null): RecentTransactionSummary {
         return RecentTransactionSummary(
             noStruk = sale.receiptNumber,
             tanggal = sale.date,
@@ -714,7 +758,9 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
                     hargaJual = itm.customUnitPrice,
                     subtotal = itm.subtotal
                 )
-            }
+            },
+            tipeMutasi = "masuk",
+            saldoAkhir = projectedBalance
         )
     }
 
@@ -754,7 +800,8 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
 
             val currentUrl = _uiState.value.effectiveSalesUrl
             if (currentUrl.isBlank()) {
-                val newRecent = toRecentSummary(sale)
+                val projectedBal = _uiState.value.currentBalance + sale.totalAmount
+                val newRecent = toRecentSummary(sale, projectedBal)
                 _uiState.update { current ->
                     val updatedRecents = (listOf(newRecent) + current.recentTransactions).distinctBy { tx -> tx.noStruk }
                     val updatedBalance = current.currentBalance + sale.totalAmount
@@ -776,7 +823,8 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
             result.fold(
                 onSuccess = { confirmedReceiptNum ->
                     val finalSale = sale.copy(receiptNumber = confirmedReceiptNum)
-                    val newRecent = toRecentSummary(finalSale)
+                    val projectedBal = _uiState.value.currentBalance + sale.totalAmount
+                    val newRecent = toRecentSummary(finalSale, projectedBal)
                     _uiState.update { current ->
                         val updatedRecents = (listOf(newRecent) + current.recentTransactions).distinctBy { tx -> tx.noStruk }
                         val updatedBalance = current.currentBalance + sale.totalAmount
@@ -850,8 +898,112 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setHistoryFilterTodayOnly(todayOnly: Boolean) {
-        _uiState.update { it.copy(historyFilterTodayOnly = todayOnly) }
+        _uiState.update {
+            it.copy(
+                historyFilterTodayOnly = todayOnly,
+                historyPeriodFilter = if (todayOnly) HistoryPeriodFilter.TODAY else HistoryPeriodFilter.ALL
+            )
+        }
     }
+
+    fun setHistoryPeriodFilter(period: HistoryPeriodFilter) {
+        _uiState.update {
+            it.copy(
+                historyPeriodFilter = period,
+                historyFilterTodayOnly = (period == HistoryPeriodFilter.TODAY)
+            )
+        }
+    }
+
+    fun exportHistoryPdf() {
+        val state = _uiState.value
+        val records = state.filteredHistoryTransactions
+        if (records.isEmpty()) {
+            _uiState.update { it.copy(errorMessage = "Tidak ada data mutasi pada periode ini untuk diunduh.") }
+            return
+        }
+        if (state.isExportingPdf) return
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(isExportingPdf = true, errorMessage = null) }
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    MutationPdfExporter.exportToDownloads(
+                        context = getApplication(),
+                        transactions = records,
+                        period = state.historyPeriodFilter,
+                        searchQuery = state.historySearchQuery,
+                        fallbackBalance = state.currentBalance
+                    )
+                }
+                val msg = if (res.savedToDownloads) {
+                    "Laporan PDF disimpan ke Download (${res.fileName})"
+                } else {
+                    "Laporan PDF siap disimpan/dibagikan (${res.fileName})"
+                }
+                _uiState.update {
+                    it.copy(
+                        isExportingPdf = false,
+                        exportedPdfNotice = ExportedPdfNotice(
+                            uriString = res.uri.toString(),
+                            fileName = res.fileName,
+                            message = msg,
+                            savedToDownloads = res.savedToDownloads
+                        )
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        isExportingPdf = false,
+                        errorMessage = "Gagal membuat laporan PDF: ${e.localizedMessage ?: "Kesalahan sistem"}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun exportHistoryPdfToUri(uri: Uri) {
+        val state = _uiState.value
+        val records = state.filteredHistoryTransactions
+        if (records.isEmpty()) return
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(isExportingPdf = true, errorMessage = null) }
+            try {
+                withContext(Dispatchers.IO) {
+                    getApplication<Application>().contentResolver.openOutputStream(uri)?.use { out ->
+                        MutationPdfExporter.writePdfToStream(
+                            outputStream = out,
+                            transactions = records,
+                            period = state.historyPeriodFilter,
+                            searchQuery = state.historySearchQuery,
+                            fallbackBalance = state.currentBalance
+                        )
+                    } ?: throw IllegalStateException("Gagal membuka lokasi penyimpanan.")
+                }
+                _uiState.update {
+                    it.copy(
+                        isExportingPdf = false,
+                        successMessage = "Laporan PDF berhasil disimpan!"
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        isExportingPdf = false,
+                        errorMessage = "Gagal menyimpan PDF: ${e.localizedMessage ?: "Kesalahan sistem"}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearExportedPdfNotice() {
+        _uiState.update { it.copy(exportedPdfNotice = null) }
+    }
+
+    fun needsLegacyCreateDocumentForPdf(): Boolean = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
 
     fun openHistoryDetail(transaction: RecentTransactionSummary) {
         _uiState.update { it.copy(selectedHistoryDetail = transaction) }
