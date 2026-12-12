@@ -547,14 +547,16 @@ function renderCatalogManager() {
           <h4 class="text-sm font-bold text-slate-900 line-clamp-2 leading-snug">${p.namaProduk}</h4>
         </div>
 
-        <div class="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between">
-          <div>
+        <div class="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between gap-2 flex-wrap">
+          <div class="min-w-0">
             <span class="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">Harga Jual</span>
-            <span class="text-base font-black text-blue-700">${formatRupiah(p.hargaJual)}</span>
-            <span class="text-[10px] text-slate-400">/${p.satuan}</span>
+            <div class="flex items-baseline gap-1 flex-wrap">
+              <span class="text-base font-black text-blue-700">${formatRupiah(p.hargaJual)}</span>
+              <span class="text-[10px] text-slate-400">/${p.satuan}</span>
+            </div>
           </div>
 
-          <div class="flex items-center space-x-1.5">
+          <div class="flex items-center space-x-1.5 flex-shrink-0">
             <button onclick="openEditPriceModal('${p.id}')" class="py-1.5 px-3 bg-blue-50 hover:bg-blue-600 text-blue-700 hover:text-white font-bold text-xs rounded-xl transition flex items-center space-x-1 border border-blue-200 hover:border-transparent">
               <i data-lucide="edit-3" class="w-3.5 h-3.5"></i>
               <span>Ubah</span>
