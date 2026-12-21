@@ -489,7 +489,8 @@ function renderCategories() {
     { id: "Burung", label: "🐦 Burung" },
     { id: "Kucing", label: "🐱 Kucing" },
     { id: "Ikan", label: "🐟 Ikan" },
-    { id: "Obat", label: "💊 Obat" }
+    { id: "Obat", label: "💊 Obat" },
+    { id: "Lainnya", label: "📦 Lainnya" }
   ];
 
   const container = document.getElementById("category-chips");
@@ -614,7 +615,8 @@ function renderCatalogCategories() {
     { id: "Burung", label: "🐦 Burung" },
     { id: "Kucing", label: "🐱 Kucing" },
     { id: "Ikan", label: "🐟 Ikan" },
-    { id: "Obat", label: "💊 Obat" }
+    { id: "Obat", label: "💊 Obat" },
+    { id: "Lainnya", label: "📦 Lainnya" }
   ];
 
   const container = document.getElementById("katalog-category-chips");
