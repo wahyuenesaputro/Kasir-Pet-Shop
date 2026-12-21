@@ -1703,6 +1703,9 @@ function getFilteredHistoryRecords() {
   const q = searchInput ? searchInput.value.trim().toLowerCase() : "";
 
   return normalized.filter(h => {
+    const isBogusZeroSale = Number(h.total) === 0 && String(h.productSummary || "").trim().toLowerCase() === "penjualan toko";
+    if (isBogusZeroSale) return false;
+
     let matchPeriod = true;
     if (historyPeriodFilter === "today") {
       matchPeriod = h.tanggal.startsWith(todayStr) || h.noStruk.includes(todayStr.replace(/-/g, ""));
@@ -2199,23 +2202,7 @@ function saveNewProduct() {
         throw new Error((data && data.message) || "Respons gagal dari Sheets");
       }
     } catch (getErr) {
-      try {
-        await fetch(prodUrl, {
-          method: "POST",
-          mode: "no-cors",
-          headers: { "Content-Type": "text/plain" },
-          body: JSON.stringify({
-            action: "add_product",
-            kategori: normCat,
-            namaProduk: cleanedName,
-            satuan: rawUnit,
-            hargaJual: price
-          })
-        });
-        console.warn("GET add_product gagal, fallback POST no-cors dijalankan:", getErr);
-      } catch (postErr) {
-        console.warn("Gagal kirim produk baru ke Google Sheets:", postErr);
-      }
+      console.warn("GET add_product gagal (POST fallback dimatikan agar tidak nyasar ke sheet Penjualan):", getErr);
     }
 
     if (syncBadge) {
@@ -2223,12 +2210,7 @@ function saveNewProduct() {
       setTimeout(() => syncBadge.classList.add("hidden"), 3500);
     }
 
-    if (syncedOk) {
-      // Jika sebelumnya masih ada produk lama yang belum masuk Sheets, pastikan ikut digabung
-      if (pendingCloudProducts.length > 0 && !isSyncingCatalog) {
-        syncMissingProductsToSheets(true);
-      }
-    } else {
+    if (!syncedOk) {
       alert(`Produk "${cleanedName}" tersimpan aman di aplikasi.\n\nPengiriman ke Google Spreadsheet belum terkonfirmasi (cek koneksi / URL Apps Script). Anda bisa menekan tombol "Lengkapi ke Sheets" di tab Katalog untuk menyinkronkan.`);
     }
   })();
@@ -2255,60 +2237,26 @@ async function syncMissingProductsToSheets(isAuto = false) {
   }
 
   let addedTotal = 0;
-  let usedFallback = false;
   let successMsg = "";
 
   try {
-    // 1. Coba endpoint massal non-destruktif sync_missing_products
-    const payload = missing.map(p => ({
-      kategori: p.kategori,
-      namaProduk: p.namaProduk,
-      satuan: p.satuanAsli || p.satuan || "pcs",
-      satuanAsli: p.satuanAsli || p.satuan || "pcs",
-      hargaJual: Number(p.hargaJual) || 0,
-      catatan: p.catatan || "Sinkron katalog otomatis"
-    }));
-
-    let batchOk = false;
-    try {
-      const res = await fetch(prodUrl, {
-        method: "POST",
-        headers: { "Content-Type": "text/plain" },
-        body: JSON.stringify({
-          action: "sync_missing_products",
-          products: payload
-        })
-      });
-      const data = await res.json();
-      if (data && data.success) {
-        batchOk = true;
-        addedTotal = Number(data.addedCount) || 0;
-        successMsg = data.message || `Berhasil melengkapi ${addedTotal} produk ke Spreadsheet.`;
-      } else {
-        usedFallback = true;
-      }
-    } catch (e) {
-      usedFallback = true;
-    }
-
-    // 2. Fallback otomatis bila deployment Apps Script belum diupdate ke versi batch
-    if (!batchOk && usedFallback) {
-      const sep = prodUrl.includes("?") ? "&" : "?";
-      for (const p of missing) {
-        try {
-          const url = `${prodUrl}${sep}action=add_product&kategori=${encodeURIComponent(p.kategori)}&namaProduk=${encodeURIComponent(p.namaProduk)}&satuan=${encodeURIComponent(p.satuanAsli || p.satuan || "pcs")}&hargaJual=${encodeURIComponent(Number(p.hargaJual) || 0)}&t=${Date.now()}`;
-          const r = await fetch(url);
-          const j = await r.json();
-          if (j && j.success) {
-            addedTotal++;
-            remoteProductKeys.add(normalizeProductKey(p.kategori, p.namaProduk));
-          }
-        } catch (err) {
-          console.warn("Gagal sync item fallback:", p.namaProduk, err);
+    // Selalu gunakan GET action=add_product agar aman di semua versi Apps Script
+    // dan TIDAK PERNAH memicu fallback doPost ke sheet Penjualan ("Penjualan Toko Rp0").
+    const sep = prodUrl.includes("?") ? "&" : "?";
+    for (const p of missing) {
+      try {
+        const url = `${prodUrl}${sep}action=add_product&kategori=${encodeURIComponent(p.kategori)}&namaProduk=${encodeURIComponent(p.namaProduk)}&satuan=${encodeURIComponent(p.satuanAsli || p.satuan || "pcs")}&hargaJual=${encodeURIComponent(Number(p.hargaJual) || 0)}&t=${Date.now()}`;
+        const r = await fetch(url);
+        const j = await r.json();
+        if (j && j.success) {
+          addedTotal++;
+          remoteProductKeys.add(normalizeProductKey(p.kategori, p.namaProduk));
         }
+      } catch (err) {
+        console.warn("Gagal sync item:", p.namaProduk, err);
       }
-      successMsg = `Berhasil menambahkan ${addedTotal} dari ${missing.length} produk yang belum ada ke Google Spreadsheet.`;
     }
+    successMsg = `Berhasil menambahkan ${addedTotal} dari ${missing.length} produk yang belum ada ke Google Spreadsheet.`;
 
     // Refresh daftar produk dari Sheets agar status sinkron & ID akurat
     const refreshRes = await fetch(`${prodUrl}?action=products&t=${Date.now()}`);
@@ -2597,11 +2545,6 @@ async function syncData() {
         renderProducts();
         renderCatalogManager();
         console.log(`[Sync] Smart Merge selesai: ${products.length} produk aktif (${data.products.length} dari Sheets, ${pendingCloudProducts.length} belum di Sheets).`);
-
-        // Otomatis lengkapi produk lama/lokal yang belum ada di Spreadsheet (non-destruktif, sekali per sesi)
-        if (pendingCloudProducts.length > 0 && !autoCatalogSyncAttempted && !isSyncingCatalog) {
-          syncMissingProductsToSheets(true);
-        }
       }
     } catch (err) {
       console.warn("Gagal sync katalog produk dari spreadsheet:", err);
@@ -2619,27 +2562,32 @@ async function syncData() {
         updateDashboard();
       }
       if (dataSales && Array.isArray(dataSales.recentTransactions) && dataSales.recentTransactions.length > 0) {
-        const formatted = dataSales.recentTransactions.map(tx => {
-          let prodSummary = "-";
-          if (Array.isArray(tx.items) && tx.items.length > 0) {
-            prodSummary = tx.items.map(i => {
-              const qtyLabel = i.satuan && i.satuan !== "trx" ? ` (${formatQty(i.jumlah || 1, normalizeSatuan(i.satuan))})` : "";
-              return `${i.namaProduk}${qtyLabel}`;
-            }).join(", ");
-          }
-          return {
-            noStruk: tx.noStruk,
-            tanggal: tx.tanggal,
-            jam: tx.jam,
-            total: Number(tx.total) || 0,
-            metodeBayar: tx.metodeBayar || "Tunai",
-            productSummary: prodSummary,
-            totalQty: Array.isArray(tx.items) ? tx.items.reduce((acc, cur) => acc + (cur.jumlah || 1), 0) : 1,
-            tipeMutasi: tx.tipeMutasi || (Number(tx.total) === 0 ? "sistem" : "masuk"),
-            kategori: (Array.isArray(tx.items) && tx.items[0]?.kategori) ? tx.items[0].kategori : "Penjualan",
-            saldoAkhir: tx.saldoAkhir !== undefined ? Number(tx.saldoAkhir) : undefined
-          };
-        });
+        const formatted = dataSales.recentTransactions
+          .filter(tx => {
+            const firstItemName = (Array.isArray(tx.items) && tx.items[0] && tx.items[0].namaProduk) ? String(tx.items[0].namaProduk) : "";
+            return !(Number(tx.total) === 0 && firstItemName.trim().toLowerCase() === "penjualan toko");
+          })
+          .map(tx => {
+            let prodSummary = "-";
+            if (Array.isArray(tx.items) && tx.items.length > 0) {
+              prodSummary = tx.items.map(i => {
+                const qtyLabel = i.satuan && i.satuan !== "trx" ? ` (${formatQty(i.jumlah || 1, normalizeSatuan(i.satuan))})` : "";
+                return `${i.namaProduk}${qtyLabel}`;
+              }).join(", ");
+            }
+            return {
+              noStruk: tx.noStruk,
+              tanggal: tx.tanggal,
+              jam: tx.jam,
+              total: Number(tx.total) || 0,
+              metodeBayar: tx.metodeBayar || "Tunai",
+              productSummary: prodSummary,
+              totalQty: Array.isArray(tx.items) ? tx.items.reduce((acc, cur) => acc + (cur.jumlah || 1), 0) : 1,
+              tipeMutasi: tx.tipeMutasi || (Number(tx.total) === 0 ? "sistem" : "masuk"),
+              kategori: (Array.isArray(tx.items) && tx.items[0]?.kategori) ? tx.items[0].kategori : "Penjualan",
+              saldoAkhir: tx.saldoAkhir !== undefined ? Number(tx.saldoAkhir) : undefined
+            };
+          });
         localStorage.setItem("petshop_local_sales", JSON.stringify(formatted));
         updateDashboard();
         if (document.getElementById("screen-riwayat") && !document.getElementById("screen-riwayat").classList.contains("hidden")) {
@@ -2722,6 +2670,9 @@ function doGet(e) {
     var incomingItems = [];
     try { incomingItems = JSON.parse(incomingRaw); } catch (ignore) {}
     return jsonResponse(syncMissingProductsToSheets(ss, incomingItems));
+  } else if (action === "bersihkan_penjualan_kosong" || action === "clean_zero_sales") {
+    var resultMsg = hapusBarisPenjualanKosong();
+    return jsonResponse({ success: true, message: resultMsg });
   } else if (action === "hapus_modal" || action === "clean_modal" || action === "hapus_harga_modal") {
     var resultMsg = hapusKolomHargaModalOtomatis();
     return jsonResponse({ success: true, message: resultMsg });
@@ -2840,6 +2791,12 @@ function doPost(e) {
     }
 
     // 2. Aksi Penjualan Kasir (Mutasi Penjualan Murni 7 Kolom)
+    var postAction = String(requestData.action || "").trim().toLowerCase();
+    var isAllowedSaleAction = (postAction === "" || postAction === "sale" || postAction === "penjualan" || postAction === "checkout" || postAction === "record_sale");
+    if (!isAllowedSaleAction) {
+      return jsonResponse({ success: false, message: "Action POST tidak dikenal (tidak dicatat ke Penjualan): " + postAction });
+    }
+
     var receiptNumber = requestData.receiptNumber || ("PS-" + Utilities.formatDate(now, tz, "yyyyMMdd-HHmmss"));
     var items = requestData.items || [];
     
@@ -2856,6 +2813,13 @@ function doPost(e) {
     }
 
     var totalPrice = Number(requestData.totalAmount) || 0;
+    if (totalPrice <= 0 && (!items || items.length === 0)) {
+      return jsonResponse({
+        success: false,
+        message: "Transaksi kosong/Rp0 diabaikan agar tidak mengotori sheet Penjualan."
+      });
+    }
+
     var paymentMethod = String(requestData.paymentMethod || "Tunai");
     var newBalance = currentBalance + totalPrice;
 
@@ -4129,6 +4093,9 @@ function getRecentSalesJson(showAll) {
       }
 
       var isMutationNote = ket.toLowerCase().includes("saldo") || ket.toLowerCase().includes("modal") || ket.toLowerCase().includes("tarik");
+      var isBogusZeroSale = (ket.trim().toLowerCase() === "penjualan toko" && masuk === 0 && keluar === 0);
+      if (isBogusZeroSale) continue;
+
       var isSale = (masuk > 0) && !isMutationNote;
 
       if (tgl === todayStr && isSale) {
@@ -4706,6 +4673,30 @@ function sanitizeNameForMatch(str) {
     .toLowerCase()
     .replace(/\\bzak\\b/g, "karung")
     .replace(/[^a-z0-9]/g, "");
+}
+
+/**
+ * Hapus otomatis semua baris nyasar "Penjualan Toko" dengan Masuk=0 & Keluar=0 di sheet Penjualan.
+ * Aman: tidak menyentuh transaksi asli, mutasi saldo, ataupun "Saldo Awal Kasir".
+ */
+function hapusBarisPenjualanKosong() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = ss.getSheetByName("Penjualan");
+  if (!sheet) return "Sheet Penjualan tidak ditemukan.";
+  var data = sheet.getDataRange().getValues();
+  if (!data || data.length < 2) return "Tidak ada data di sheet Penjualan.";
+
+  var deletedCount = 0;
+  for (var r = data.length - 1; r >= 1; r--) {
+    var ket = String(data[r][2] || "").trim().toLowerCase();
+    var masuk = parseNumber(data[r][3]);
+    var keluar = parseNumber(data[r][4]);
+    if (ket === "penjualan toko" && masuk === 0 && keluar === 0) {
+      sheet.deleteRow(r + 1);
+      deletedCount++;
+    }
+  }
+  return "Berhasil menghapus " + deletedCount + " baris nyasar 'Penjualan Toko Rp0'. Data transaksi asli & saldo tetap aman.";
 }
 `;
 

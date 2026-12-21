@@ -70,6 +70,9 @@ function doGet(e) {
     var incomingItems = [];
     try { incomingItems = JSON.parse(incomingRaw); } catch (ignore) {}
     return jsonResponse(syncMissingProductsToSheets(ss, incomingItems));
+  } else if (action === "bersihkan_penjualan_kosong" || action === "clean_zero_sales") {
+    var resultMsg = hapusBarisPenjualanKosong();
+    return jsonResponse({ success: true, message: resultMsg });
   } else if (action === "hapus_modal" || action === "clean_modal" || action === "hapus_harga_modal") {
     var resultMsg = hapusKolomHargaModalOtomatis();
     return jsonResponse({ success: true, message: resultMsg });
@@ -188,6 +191,12 @@ function doPost(e) {
     }
 
     // 2. Aksi Penjualan Kasir (Mutasi Penjualan Murni 7 Kolom)
+    var postAction = String(requestData.action || "").trim().toLowerCase();
+    var isAllowedSaleAction = (postAction === "" || postAction === "sale" || postAction === "penjualan" || postAction === "checkout" || postAction === "record_sale");
+    if (!isAllowedSaleAction) {
+      return jsonResponse({ success: false, message: "Action POST tidak dikenal (tidak dicatat ke Penjualan): " + postAction });
+    }
+
     var receiptNumber = requestData.receiptNumber || ("PS-" + Utilities.formatDate(now, tz, "yyyyMMdd-HHmmss"));
     var items = requestData.items || [];
     
@@ -204,6 +213,13 @@ function doPost(e) {
     }
 
     var totalPrice = Number(requestData.totalAmount) || 0;
+    if (totalPrice <= 0 && (!items || items.length === 0)) {
+      return jsonResponse({
+        success: false,
+        message: "Transaksi kosong/Rp0 diabaikan agar tidak mengotori sheet Penjualan."
+      });
+    }
+
     var paymentMethod = String(requestData.paymentMethod || "Tunai");
     var newBalance = currentBalance + totalPrice;
 
@@ -1477,6 +1493,9 @@ function getRecentSalesJson(showAll) {
       }
 
       var isMutationNote = ket.toLowerCase().includes("saldo") || ket.toLowerCase().includes("modal") || ket.toLowerCase().includes("tarik");
+      var isBogusZeroSale = (ket.trim().toLowerCase() === "penjualan toko" && masuk === 0 && keluar === 0);
+      if (isBogusZeroSale) continue;
+
       var isSale = (masuk > 0) && !isMutationNote;
 
       if (tgl === todayStr && isSale) {
@@ -2054,6 +2073,30 @@ function sanitizeNameForMatch(str) {
     .toLowerCase()
     .replace(/\bzak\b/g, "karung")
     .replace(/[^a-z0-9]/g, "");
+}
+
+/**
+ * Hapus otomatis semua baris nyasar "Penjualan Toko" dengan Masuk=0 & Keluar=0 di sheet Penjualan.
+ * Aman: tidak menyentuh transaksi asli, mutasi saldo, ataupun "Saldo Awal Kasir".
+ */
+function hapusBarisPenjualanKosong() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = ss.getSheetByName("Penjualan");
+  if (!sheet) return "Sheet Penjualan tidak ditemukan.";
+  var data = sheet.getDataRange().getValues();
+  if (!data || data.length < 2) return "Tidak ada data di sheet Penjualan.";
+
+  var deletedCount = 0;
+  for (var r = data.length - 1; r >= 1; r--) {
+    var ket = String(data[r][2] || "").trim().toLowerCase();
+    var masuk = parseNumber(data[r][3]);
+    var keluar = parseNumber(data[r][4]);
+    if (ket === "penjualan toko" && masuk === 0 && keluar === 0) {
+      sheet.deleteRow(r + 1);
+      deletedCount++;
+    }
+  }
+  return "Berhasil menghapus " + deletedCount + " baris nyasar 'Penjualan Toko Rp0'. Data transaksi asli & saldo tetap aman.";
 }
 
 """.trimIndent()

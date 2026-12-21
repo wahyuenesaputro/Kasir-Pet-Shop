@@ -594,10 +594,6 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
                                 successMessage = "Produk '${newProduct.namaProduk}' berhasil tersimpan di Spreadsheet!"
                             )
                         }
-
-                        if (pendingCloudProducts.isNotEmpty() && !_uiState.value.isSyncingCatalog) {
-                            syncMissingProductsToSheets(isAuto = true)
-                        }
                     },
                     onFailure = { err ->
                         _uiState.update {
@@ -839,11 +835,6 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
                             isLoadingProducts = false,
                             errorMessage = null
                         )
-                    }
-
-                    // Otomatis lengkapi 78 barang lama / lokal yang belum ada di Spreadsheet (non-destruktif, sekali per sesi)
-                    if (pendingCloudProducts.isNotEmpty() && currentUrl.isNotBlank() && !autoCatalogSyncAttempted && !_uiState.value.isSyncingCatalog) {
-                        syncMissingProductsToSheets(isAuto = true)
                     }
                 },
                 onFailure = { error ->

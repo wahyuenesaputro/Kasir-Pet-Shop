@@ -280,6 +280,9 @@ class PetShopRepository {
 
                     val totalVal = txObj.optDouble("total", 0.0)
                     val firstSummary = items.firstOrNull()?.namaProduk.orEmpty()
+                    if (totalVal == 0.0 && firstSummary.trim().equals("Penjualan Toko", ignoreCase = true)) {
+                        continue
+                    }
                     val rawTipe = txObj.optString("tipeMutasi", "")
                     val resolvedTipe = when {
                         rawTipe.isNotBlank() && !(totalVal == 0.0 && firstSummary.contains("saldo awal", ignoreCase = true)) -> rawTipe
@@ -358,19 +361,21 @@ class PetShopRepository {
         }
 
         try {
-            val root = JSONObject()
-            root.put("action", "add_product")
-            root.put("kategori", product.kategori)
-            root.put("namaProduk", product.namaProduk)
-            root.put("satuan", product.satuanAsli.ifBlank { product.satuan })
-            root.put("hargaJual", product.hargaJual)
-
-            val requestBody = root.toString().toRequestBody(textPlainMediaType)
-            val fullUrl = if (url.contains("?")) "$url&action=add_product" else "$url?action=add_product"
+            // Selalu gunakan GET ?action=add_product agar TIDAK pernah jatuh ke blok Penjualan di Apps Script versi lama
+            val sep = if (url.contains("?")) "&" else "?"
+            val unitParam = java.net.URLEncoder.encode(product.satuanAsli.ifBlank { product.satuan }, "UTF-8")
+            val catParam = java.net.URLEncoder.encode(product.kategori, "UTF-8")
+            val nameParam = java.net.URLEncoder.encode(product.namaProduk, "UTF-8")
+            val priceParam = if (product.hargaJual % 1.0 == 0.0) {
+                product.hargaJual.toLong().toString()
+            } else {
+                product.hargaJual.toString()
+            }
+            val fullUrl = "${url}${sep}action=add_product&kategori=$catParam&namaProduk=$nameParam&satuan=$unitParam&hargaJual=$priceParam&t=${System.currentTimeMillis()}"
 
             val request = Request.Builder()
                 .url(fullUrl)
-                .post(requestBody)
+                .get()
                 .build()
 
             client.newCall(request).execute().use { response ->
@@ -400,60 +405,23 @@ class PetShopRepository {
         }
 
         try {
-            val itemsArray = JSONArray()
-            missingProducts.forEach { prod ->
-                val obj = JSONObject()
-                obj.put("kategori", prod.kategori)
-                obj.put("namaProduk", prod.namaProduk)
-                obj.put("satuan", prod.satuanAsli.ifBlank { prod.satuan })
-                obj.put("satuanAsli", prod.satuanAsli.ifBlank { prod.satuan })
-                obj.put("hargaJual", prod.hargaJual)
-                obj.put("catatan", prod.catatan.ifBlank { "Sinkron katalog otomatis" })
-                itemsArray.put(obj)
+            // Selalu gunakan GET ?action=add_product per item agar 100% aman di semua versi Apps Script
+            // dan TIDAK PERNAH menulis baris kosong "Penjualan Toko Rp0" ke sheet Penjualan.
+            var addedCount = 0
+            for (prod in missingProducts) {
+                val r = addProduct(url, prod)
+                if (r.isSuccess) addedCount++
             }
-
-            val root = JSONObject()
-            root.put("action", "sync_missing_products")
-            root.put("products", itemsArray)
-
-            val requestBody = root.toString().toRequestBody(textPlainMediaType)
-            val fullUrl = if (url.contains("?")) "$url&action=sync_missing_products" else "$url?action=sync_missing_products"
-            val request = Request.Builder()
-                .url(fullUrl)
-                .post(requestBody)
-                .build()
-
-            var fallbackNeeded = false
-            client.newCall(request).execute().use { response ->
-                if (response.isSuccessful) {
-                    val bodyString = response.body?.string().orEmpty()
-                    val json = runCatching { JSONObject(bodyString) }.getOrNull()
-                    if (json != null && json.optBoolean("success", false)) {
-                        val added = json.optInt("addedCount", 0)
-                        val msg = json.optString(
-                            "message",
-                            "Berhasil melengkapi $added produk ke Google Spreadsheet."
-                        )
-                        return@withContext Result.success(Pair(added, msg))
-                    } else {
-                        fallbackNeeded = true
-                    }
-                } else {
-                    fallbackNeeded = true
-                }
+            val msg = if (addedCount > 0) {
+                "Berhasil menambahkan $addedCount dari ${missingProducts.size} produk ke Google Spreadsheet."
+            } else {
+                "Gagal menyinkronkan produk ke Spreadsheet. Cek koneksi/URL Apps Script."
             }
-
-            if (fallbackNeeded) {
-                var addedCount = 0
-                for (prod in missingProducts) {
-                    val r = addProduct(url, prod)
-                    if (r.isSuccess) addedCount++
-                }
-                val msg = "Berhasil menambahkan $addedCount dari ${missingProducts.size} produk ke Google Spreadsheet."
-                return@withContext Result.success(Pair(addedCount, msg))
+            if (addedCount > 0) {
+                Result.success(Pair(addedCount, msg))
+            } else {
+                Result.failure(IOException(msg))
             }
-
-            Result.failure(IOException("Gagal menyinkronkan katalog ke Spreadsheet"))
         } catch (e: Exception) {
             Result.failure(e)
         }
