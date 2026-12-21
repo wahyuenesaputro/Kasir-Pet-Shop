@@ -124,7 +124,6 @@ fun KasirScreen(
         Pair("Ayam", "🐔 Ayam"),
         Pair("Kucing", "🐱 Kucing"),
         Pair("Ikan", "🐟 Ikan"),
-        Pair("Obat", "💊 Obat"),
         Pair("Lainnya", "📦 Lainnya")
     )
 
