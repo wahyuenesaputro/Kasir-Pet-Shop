@@ -352,9 +352,9 @@ class PetShopRepository {
         }
     }
 
-    suspend fun addProduct(url: String, product: Product): Result<Unit> = withContext(Dispatchers.IO) {
+    suspend fun addProduct(url: String, product: Product): Result<String> = withContext(Dispatchers.IO) {
         if (url.isBlank()) {
-            return@withContext Result.success(Unit) // Offline / local only
+            return@withContext Result.success(product.id) // Offline / local only
         }
 
         try {
@@ -362,7 +362,7 @@ class PetShopRepository {
             root.put("action", "add_product")
             root.put("kategori", product.kategori)
             root.put("namaProduk", product.namaProduk)
-            root.put("satuan", product.satuan)
+            root.put("satuan", product.satuanAsli.ifBlank { product.satuan })
             root.put("hargaJual", product.hargaJual)
 
             val requestBody = root.toString().toRequestBody(textPlainMediaType)
@@ -383,8 +383,77 @@ class PetShopRepository {
                     val msg = json.optString("message", "Gagal menambah produk di spreadsheet")
                     return@withContext Result.failure(IOException(msg))
                 }
-                Result.success(Unit)
+                val serverId = json.optString("id", "").ifBlank { product.id }
+                Result.success(serverId)
             }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun syncMissingProducts(url: String, missingProducts: List<Product>): Result<Pair<Int, String>> = withContext(Dispatchers.IO) {
+        if (url.isBlank()) {
+            return@withContext Result.failure(IOException("URL Spreadsheet belum diatur"))
+        }
+        if (missingProducts.isEmpty()) {
+            return@withContext Result.success(Pair(0, "Semua produk sudah lengkap di Google Spreadsheet."))
+        }
+
+        try {
+            val itemsArray = JSONArray()
+            missingProducts.forEach { prod ->
+                val obj = JSONObject()
+                obj.put("kategori", prod.kategori)
+                obj.put("namaProduk", prod.namaProduk)
+                obj.put("satuan", prod.satuanAsli.ifBlank { prod.satuan })
+                obj.put("satuanAsli", prod.satuanAsli.ifBlank { prod.satuan })
+                obj.put("hargaJual", prod.hargaJual)
+                obj.put("catatan", prod.catatan.ifBlank { "Sinkron katalog otomatis" })
+                itemsArray.put(obj)
+            }
+
+            val root = JSONObject()
+            root.put("action", "sync_missing_products")
+            root.put("products", itemsArray)
+
+            val requestBody = root.toString().toRequestBody(textPlainMediaType)
+            val fullUrl = if (url.contains("?")) "$url&action=sync_missing_products" else "$url?action=sync_missing_products"
+            val request = Request.Builder()
+                .url(fullUrl)
+                .post(requestBody)
+                .build()
+
+            var fallbackNeeded = false
+            client.newCall(request).execute().use { response ->
+                if (response.isSuccessful) {
+                    val bodyString = response.body?.string().orEmpty()
+                    val json = runCatching { JSONObject(bodyString) }.getOrNull()
+                    if (json != null && json.optBoolean("success", false)) {
+                        val added = json.optInt("addedCount", 0)
+                        val msg = json.optString(
+                            "message",
+                            "Berhasil melengkapi $added produk ke Google Spreadsheet."
+                        )
+                        return@withContext Result.success(Pair(added, msg))
+                    } else {
+                        fallbackNeeded = true
+                    }
+                } else {
+                    fallbackNeeded = true
+                }
+            }
+
+            if (fallbackNeeded) {
+                var addedCount = 0
+                for (prod in missingProducts) {
+                    val r = addProduct(url, prod)
+                    if (r.isSuccess) addedCount++
+                }
+                val msg = "Berhasil menambahkan $addedCount dari ${missingProducts.size} produk ke Google Spreadsheet."
+                return@withContext Result.success(Pair(addedCount, msg))
+            }
+
+            Result.failure(IOException("Gagal menyinkronkan katalog ke Spreadsheet"))
         } catch (e: Exception) {
             Result.failure(e)
         }

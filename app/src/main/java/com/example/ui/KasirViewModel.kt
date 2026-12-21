@@ -16,6 +16,8 @@ import com.example.model.RecentTransactionSummary
 import com.example.model.SaleTransaction
 import com.example.model.TodaySalesSummary
 import com.example.model.formatRupiah
+import com.example.model.normalizeCategoryLabel
+import com.example.model.productIdentityKey
 import com.example.utils.HistoryReportSummary
 import com.example.utils.MutationPdfExporter
 import kotlinx.coroutines.Dispatchers
@@ -77,7 +79,9 @@ data class KasirUiState(
     val qrisCity: String = "JAKARTA",
     val qrisPostalCode: String = "12340",
     val qrisStaticBasePayload: String = "",
-    val isDynamicQrisModalOpen: Boolean = false
+    val isDynamicQrisModalOpen: Boolean = false,
+    val pendingCloudProductsCount: Int = 0,
+    val isSyncingCatalog: Boolean = false
 ) {
     val effectiveProductUrl: String
         get() = productScriptUrl.ifBlank { salesScriptUrl.ifBlank { appsScriptUrl } }
@@ -212,9 +216,14 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = PetShopRepository()
     private val prefs = PetShopPrefs(application)
 
+    private var remoteProductKeys: Set<String> = emptySet()
+    private var pendingCloudProducts: List<Product> = emptyList()
+    private var autoCatalogSyncAttempted: Boolean = false
+
     private val _uiState = MutableStateFlow(
         KasirUiState(
-            products = applyPriceOverrides(SampleCatalog.defaultProducts),
+            products = applyPriceOverrides(emptyList()),
+            pendingCloudProductsCount = pendingCloudProducts.size,
             appsScriptUrl = prefs.appsScriptUrl,
             productScriptUrl = prefs.productScriptUrl,
             salesScriptUrl = prefs.salesScriptUrl,
@@ -247,59 +256,115 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
         loadRecent()
     }
 
-    private fun applyPriceOverrides(rawList: List<Product>): List<Product> {
+    private fun normalizeProductForDisplay(prod: Product, overrides: Map<String, Product>, customPrices: Map<String, Double>): Product {
+        val key = productIdentityKey(prod.kategori, prod.namaProduk)
+        var p = overrides[prod.id] ?: overrides[key] ?: prod
+
+        // Sanitasi nama produk: Zak -> Karung
+        val cleanedName = p.namaProduk
+            .replace(Regex("(?i)\\b1\\s*Zak\\b"), "1 Karung")
+            .replace(Regex("(?i)\\bZak\\b"), "Karung")
+
+        val normCat = normalizeCategoryLabel(p.kategori)
+        val rawSatuan = p.satuanAsli.ifBlank { p.satuan }.trim()
+        val isKarung = p.satuan.equals("zak", ignoreCase = true) ||
+                p.satuan.equals("karung", ignoreCase = true) ||
+                p.satuan.equals("sak", ignoreCase = true) ||
+                rawSatuan.equals("zak", ignoreCase = true) ||
+                rawSatuan.equals("karung", ignoreCase = true) ||
+                rawSatuan.equals("sak", ignoreCase = true) ||
+                cleanedName.contains("karung", ignoreCase = true) ||
+                cleanedName.contains("zak", ignoreCase = true)
+
+        val finalSatuan = if (isKarung) "kg" else "pcs"
+        val finalSatuanAsli = if (isKarung) "karung" else rawSatuan.ifBlank { "pcs" }
+
+        val overridePrice = customPrices[p.id] ?: customPrices[key]
+        return if (overridePrice != null && overridePrice > 0.0) {
+            p.copy(
+                kategori = normCat,
+                namaProduk = cleanedName,
+                satuan = finalSatuan,
+                satuanAsli = finalSatuanAsli,
+                hargaJual = overridePrice,
+                hargaBelumDiisi = false
+            )
+        } else {
+            p.copy(
+                kategori = normCat,
+                namaProduk = cleanedName,
+                satuan = finalSatuan,
+                satuanAsli = finalSatuanAsli
+            )
+        }
+    }
+
+    private fun applyPriceOverrides(remoteList: List<Product>): List<Product> {
         val deletedIds = prefs.getDeletedProductIds()
         val customCreated = prefs.getCustomCreatedProducts()
         val overrides = prefs.getProductOverrides()
         val customPrices = prefs.getAllCustomPrices()
 
-        if (rawList.isEmpty() && prefs.isCleanSlate) {
+        if (remoteList.isEmpty() && prefs.isCleanSlate) {
             prefs.isCleanSlate = false
         }
 
-        // 1. Jika mode bersih aktif, sembunyikan baris lama yang belum dibersihkan dari spreadsheet fisik
-        val effectiveRaw = if (prefs.isCleanSlate) emptyList() else rawList
-        val combined = customCreated + effectiveRaw
+        val mergedMap = LinkedHashMap<String, Product>()
+        val nextRemoteKeys = mutableSetOf<String>()
 
-        // 2. Filter produk yang telah dihapus
-        val activeProducts = combined.filterNot { deletedIds.contains(it.id) }
-
-        // 3. Terapkan override nama/satuan/kategori/harga jika ada & sanitasi Zak -> Karung
-        return activeProducts.map { prod ->
-            var p = overrides[prod.id] ?: prod
-
-            // Sanitasi nama produk: Zak -> Karung
-            val cleanedName = p.namaProduk
-                .replace(Regex("(?i)\\b1\\s*Zak\\b"), "1 Karung")
-                .replace(Regex("(?i)\\bZak\\b"), "Karung")
-
-            val isKarung = p.satuan.equals("zak", ignoreCase = true) ||
-                    p.satuan.equals("karung", ignoreCase = true) ||
-                    p.satuan.equals("sak", ignoreCase = true) ||
-                    cleanedName.contains("karung", ignoreCase = true) ||
-                    cleanedName.contains("zak", ignoreCase = true)
-
-            val finalSatuan = if (isKarung) "kg" else "pcs"
-            val finalSatuanAsli = if (isKarung) "karung" else "pcs"
-
-            val overridePrice = customPrices[p.id]
-            if (overridePrice != null && overridePrice > 0.0) {
-                p = p.copy(
-                    namaProduk = cleanedName,
-                    satuan = finalSatuan,
-                    satuanAsli = finalSatuanAsli,
-                    hargaJual = overridePrice,
-                    hargaBelumDiisi = false
-                )
-            } else {
-                p = p.copy(
-                    namaProduk = cleanedName,
-                    satuan = finalSatuan,
-                    satuanAsli = finalSatuanAsli
-                )
+        // 1. Katalog dasar 78 produk (selalu dipertahankan agar tidak pernah hilang saat Sheets baru berisi sebagian item seperti Obat)
+        SampleCatalog.defaultProducts.forEach { base ->
+            val normalized = normalizeProductForDisplay(base, overrides, customPrices)
+            if (!prefs.isProductDeleted(normalized, deletedIds)) {
+                mergedMap[productIdentityKey(normalized.kategori, normalized.namaProduk)] = normalized
             }
-            p
         }
+
+        // 2. Produk kustom tambahan kasir
+        customCreated.forEach { custom ->
+            val normalized = normalizeProductForDisplay(custom, overrides, customPrices)
+            if (!prefs.isProductDeleted(normalized, deletedIds)) {
+                mergedMap[productIdentityKey(normalized.kategori, normalized.namaProduk)] = normalized
+            }
+        }
+
+        // 3. Data terbaru dari Google Spreadsheet (prioritas tertinggi & deduplikasi berbasis kategori+nama)
+        val effectiveRemote = if (prefs.isCleanSlate) emptyList() else remoteList
+        effectiveRemote.forEach { remote ->
+            val normalized = normalizeProductForDisplay(remote, overrides, customPrices)
+            if (!prefs.isProductDeleted(normalized, deletedIds)) {
+                val key = productIdentityKey(normalized.kategori, normalized.namaProduk)
+                nextRemoteKeys.add(key)
+                mergedMap[key] = normalized
+            }
+        }
+
+        // Bersihkan salinan custom lokal yang sudah terkonfirmasi ada di Google Spreadsheet agar tidak duplikat
+        if (effectiveRemote.isNotEmpty()) {
+            val remainingCustom = customCreated.filter { c ->
+                val key = productIdentityKey(c.kategori, c.namaProduk)
+                !nextRemoteKeys.contains(key) && !prefs.isProductDeleted(c, deletedIds)
+            }
+            if (remainingCustom.size != customCreated.size) {
+                prefs.saveCustomCreatedProducts(remainingCustom)
+            }
+        }
+
+        remoteProductKeys = nextRemoteKeys
+
+        // Produk baru lokal yang belum tersinkron ditampilkan paling atas, diikuti sisa katalog
+        val customFirst = mutableListOf<Product>()
+        val rest = mutableListOf<Product>()
+        mergedMap.forEach { (key, item) ->
+            if (!nextRemoteKeys.contains(key) && item.id.startsWith("prod_")) {
+                customFirst.add(item)
+            } else {
+                rest.add(item)
+            }
+        }
+        val combined = customFirst + rest
+        pendingCloudProducts = combined.filter { !nextRemoteKeys.contains(productIdentityKey(it.kategori, it.namaProduk)) }
+        return combined
     }
 
     fun selectCategory(category: String) {
@@ -447,36 +512,103 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
 
     fun addNewProduct(name: String, category: String, unit: String, price: Double) {
         if (name.isBlank()) return
-        val newId = "prod_${System.currentTimeMillis()}"
+        val cleanedName = name.trim()
+            .replace(Regex("(?i)\\b1\\s*Zak\\b"), "1 Karung")
+            .replace(Regex("(?i)\\bZak\\b"), "Karung")
+        val normCat = normalizeCategoryLabel(category.ifBlank { "Lainnya" })
+        val rawUnit = unit.trim().ifBlank { "pcs" }
+        val isKarung = rawUnit.equals("zak", ignoreCase = true) ||
+                rawUnit.equals("karung", ignoreCase = true) ||
+                rawUnit.equals("sak", ignoreCase = true) ||
+                cleanedName.contains("karung", ignoreCase = true) ||
+                cleanedName.contains("zak", ignoreCase = true)
+        val normUnit = if (isKarung) "kg" else "pcs"
+        val prodKey = productIdentityKey(normCat, cleanedName)
+
+        // Jika pengguna menambahkan ulang produk yang pernah dihapus, lepaskan dari daftar hapus
+        prefs.removeDeletedProductId(prodKey)
+        prefs.isCleanSlate = false
+
+        val existing = _uiState.value.products.find { productIdentityKey(it.kategori, it.namaProduk) == prodKey }
         val newProduct = Product(
-            id = newId,
-            kategori = category.ifBlank { "Lainnya" },
-            namaProduk = name.trim(),
-            satuan = unit.ifBlank { "pcs" },
+            id = existing?.id ?: "prod_${System.currentTimeMillis()}",
+            kategori = normCat,
+            namaProduk = cleanedName,
+            satuan = normUnit,
+            satuanAsli = if (isKarung) "karung" else rawUnit,
             hargaJual = price.coerceAtLeast(0.0),
             hargaBelumDiisi = price <= 0.0
         )
 
-        // Simpan ke SharedPreferences
-        val currentCreated = prefs.getCustomCreatedProducts().toMutableList()
+        // Simpan ke SharedPreferences dengan deduplikasi berdasarkan kunci unik
+        val currentCreated = prefs.getCustomCreatedProducts()
+            .filterNot { productIdentityKey(it.kategori, it.namaProduk) == prodKey }
+            .toMutableList()
         currentCreated.add(0, newProduct)
         prefs.saveCustomCreatedProducts(currentCreated)
 
-        // Sinkronkan produk baru ke Google Spreadsheet
-        val scriptUrl = _uiState.value.effectiveProductUrl
-        if (scriptUrl.isNotBlank()) {
-            viewModelScope.launch {
-                repository.addProduct(scriptUrl, newProduct)
+        val updatedProducts = listOf(newProduct) + _uiState.value.products.filterNot {
+            productIdentityKey(it.kategori, it.namaProduk) == prodKey
+        }
+        if (!remoteProductKeys.contains(prodKey)) {
+            pendingCloudProducts = listOf(newProduct) + pendingCloudProducts.filterNot {
+                productIdentityKey(it.kategori, it.namaProduk) == prodKey
             }
         }
 
         _uiState.update { state ->
-            val updatedProducts = listOf(newProduct) + state.products
             state.copy(
                 products = updatedProducts,
+                pendingCloudProductsCount = pendingCloudProducts.size,
                 isAddProductDialogOpen = false,
-                successMessage = "Produk '${newProduct.namaProduk}' ditambahkan & disinkronkan ke Spreadsheet!"
+                successMessage = "Produk '${newProduct.namaProduk}' ditambahkan. Menyinkronkan ke Spreadsheet..."
             )
+        }
+
+        // Sinkronkan produk baru ke Google Spreadsheet dan laporkan status nyata
+        val scriptUrl = _uiState.value.effectiveProductUrl
+        if (scriptUrl.isNotBlank()) {
+            viewModelScope.launch {
+                val res = repository.addProduct(scriptUrl, newProduct)
+                res.fold(
+                    onSuccess = { serverId ->
+                        remoteProductKeys = remoteProductKeys + prodKey
+                        pendingCloudProducts = pendingCloudProducts.filterNot {
+                            productIdentityKey(it.kategori, it.namaProduk) == prodKey
+                        }
+                        val remainingCustom = prefs.getCustomCreatedProducts()
+                            .filterNot { productIdentityKey(it.kategori, it.namaProduk) == prodKey }
+                        prefs.saveCustomCreatedProducts(remainingCustom)
+
+                        _uiState.update { state ->
+                            val fixedList = state.products.map { p ->
+                                if (productIdentityKey(p.kategori, p.namaProduk) == prodKey) {
+                                    p.copy(id = serverId)
+                                } else {
+                                    p
+                                }
+                            }
+                            state.copy(
+                                products = fixedList,
+                                pendingCloudProductsCount = pendingCloudProducts.size,
+                                successMessage = "Produk '${newProduct.namaProduk}' berhasil tersimpan di Spreadsheet!"
+                            )
+                        }
+
+                        if (pendingCloudProducts.isNotEmpty() && !_uiState.value.isSyncingCatalog) {
+                            syncMissingProductsToSheets(isAuto = true)
+                        }
+                    },
+                    onFailure = { err ->
+                        _uiState.update {
+                            it.copy(
+                                pendingCloudProductsCount = pendingCloudProducts.size,
+                                errorMessage = "Produk tersimpan lokal, tapi gagal kirim ke Spreadsheet: ${err.localizedMessage ?: "Cek koneksi/URL"}. Tekan 'Lengkapi ke Sheets' nanti."
+                            )
+                        }
+                    }
+                )
+            }
         }
     }
 
@@ -562,21 +694,32 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
     fun confirmDeleteProduct() {
         val target = _uiState.value.productToDelete ?: return
         val pId = target.id
+        val pKey = productIdentityKey(target.kategori, target.namaProduk)
 
-        // Catat ID di deleted_product_ids_set
+        // Catat ID & kunci unik di deleted_product_ids_set agar tidak hidup kembali saat Smart Merge
         prefs.addDeletedProductId(pId)
+        prefs.addDeletedProductId(pKey)
 
         // Hapus juga dari daftar kustom jika ada
         val customList = prefs.getCustomCreatedProducts().toMutableList()
-        customList.removeAll { it.id == pId }
+        customList.removeAll { it.id == pId || productIdentityKey(it.kategori, it.namaProduk) == pKey }
         prefs.saveCustomCreatedProducts(customList)
 
+        pendingCloudProducts = pendingCloudProducts.filterNot {
+            productIdentityKey(it.kategori, it.namaProduk) == pKey
+        }
+
         _uiState.update { state ->
-            val updatedProducts = state.products.filterNot { it.id == pId }
-            val updatedCart = state.cart.filterNot { it.product.id == pId }
+            val updatedProducts = state.products.filterNot {
+                it.id == pId || productIdentityKey(it.kategori, it.namaProduk) == pKey
+            }
+            val updatedCart = state.cart.filterNot {
+                it.product.id == pId || productIdentityKey(it.product.kategori, it.product.namaProduk) == pKey
+            }
             state.copy(
                 products = updatedProducts,
                 cart = updatedCart,
+                pendingCloudProductsCount = pendingCloudProducts.size,
                 productToDelete = null,
                 successMessage = "Produk '${target.namaProduk}' telah dihapus dari katalog."
             )
@@ -687,23 +830,80 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
 
             result.fold(
                 onSuccess = { list ->
-                    val baseList = if (list.isEmpty()) SampleCatalog.defaultProducts else list
-                    val finalProducts = applyPriceOverrides(baseList)
+                    // Smart Merge: selalu gabungkan data Sheets + 78 barang lama + produk custom lokal tanpa duplikat
+                    val finalProducts = applyPriceOverrides(list)
                     _uiState.update {
                         it.copy(
                             products = finalProducts,
+                            pendingCloudProductsCount = pendingCloudProducts.size,
                             isLoadingProducts = false,
                             errorMessage = null
                         )
                     }
+
+                    // Otomatis lengkapi 78 barang lama / lokal yang belum ada di Spreadsheet (non-destruktif, sekali per sesi)
+                    if (pendingCloudProducts.isNotEmpty() && currentUrl.isNotBlank() && !autoCatalogSyncAttempted && !_uiState.value.isSyncingCatalog) {
+                        syncMissingProductsToSheets(isAuto = true)
+                    }
                 },
                 onFailure = { error ->
-                    val fallback = applyPriceOverrides(SampleCatalog.defaultProducts)
+                    val fallback = applyPriceOverrides(emptyList())
                     _uiState.update {
                         it.copy(
                             products = if (it.products.isNotEmpty()) it.products else fallback,
+                            pendingCloudProductsCount = pendingCloudProducts.size,
                             isLoadingProducts = false,
                             errorMessage = if (silent) null else "Gagal memuat dari Spreadsheet: ${error.localizedMessage ?: "Cek URL"}. Menggunakan katalog lokal."
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun syncMissingProductsToSheets(isAuto: Boolean = false) {
+        val currentUrl = _uiState.value.effectiveProductUrl
+        if (currentUrl.isBlank() || _uiState.value.isSyncingCatalog) return
+
+        val missing = pendingCloudProducts.toList()
+        if (missing.isEmpty()) {
+            if (!isAuto) {
+                _uiState.update { it.copy(successMessage = "Semua produk sudah lengkap di Google Spreadsheet!") }
+            }
+            return
+        }
+
+        autoCatalogSyncAttempted = true
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSyncingCatalog = true, errorMessage = null) }
+            val res = repository.syncMissingProducts(currentUrl, missing)
+            res.fold(
+                onSuccess = { (_, msg) ->
+                    val refreshed = repository.fetchProducts(currentUrl)
+                    refreshed.onSuccess { list ->
+                        val merged = applyPriceOverrides(list)
+                        _uiState.update {
+                            it.copy(
+                                products = merged,
+                                pendingCloudProductsCount = pendingCloudProducts.size,
+                                isSyncingCatalog = false,
+                                successMessage = if (isAuto) null else msg
+                            )
+                        }
+                    }.onFailure {
+                        _uiState.update {
+                            it.copy(
+                                isSyncingCatalog = false,
+                                successMessage = if (isAuto) null else msg
+                            )
+                        }
+                    }
+                },
+                onFailure = { err ->
+                    _uiState.update {
+                        it.copy(
+                            isSyncingCatalog = false,
+                            errorMessage = if (isAuto) null else "Gagal melengkapi katalog ke Spreadsheet: ${err.localizedMessage ?: "Cek koneksi/URL"}"
                         )
                     }
                 }

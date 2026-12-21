@@ -285,15 +285,30 @@
           </div>
           <p class="text-xs text-slate-500 mt-1">Ubah harga jual produk dengan cepat. Perubahan seketika aktif pada kasir desktop & mobile.</p>
         </div>
-        <div class="flex items-center space-x-2">
+        <div class="flex items-center flex-wrap gap-2">
           <span class="text-xs font-bold text-slate-500 bg-slate-100 px-3 py-1.5 rounded-xl" id="katalog-total-badge">
             0 Produk
           </span>
+          <button onclick="syncMissingProductsToSheets()" id="btn-sync-catalog-sheets" class="hidden py-1.5 px-3 bg-amber-500 hover:bg-amber-600 text-white rounded-xl text-xs font-bold transition flex items-center space-x-1.5 shadow-sm" title="Kirim produk yang belum ada di Google Spreadsheet (aman, tidak menghapus data lama)">
+            <i data-lucide="cloud-upload" class="w-4 h-4"></i>
+            <span id="btn-sync-catalog-sheets-text">Lengkapi ke Sheets</span>
+          </button>
           <button onclick="openAddProductModal()" class="py-1.5 px-3.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold transition flex items-center space-x-1.5 shadow-sm">
             <i data-lucide="plus-circle" class="w-4 h-4"></i>
             <span>+ Produk Baru</span>
           </button>
         </div>
+      </div>
+
+      <!-- Banner status sinkronisasi katalog (tampil jika ada produk lokal/lama yang belum tersimpan di Google Sheets) -->
+      <div id="katalog-sync-banner" class="hidden bg-amber-50 border border-amber-200 rounded-2xl px-4 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs text-amber-900">
+        <div class="flex items-center space-x-2">
+          <i data-lucide="cloud-off" class="w-4 h-4 text-amber-600 flex-shrink-0"></i>
+          <span id="katalog-sync-banner-text" class="font-medium">Sebagian produk belum tersimpan di Google Spreadsheet.</span>
+        </div>
+        <button onclick="syncMissingProductsToSheets()" class="self-start sm:self-auto px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-lg font-bold text-xs transition whitespace-nowrap">
+          Lengkapi Sekarang
+        </button>
       </div>
 
       <!-- Search & Filter Controls -->

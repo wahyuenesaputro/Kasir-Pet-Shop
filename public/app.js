@@ -13,6 +13,10 @@ let currentPaymentMethod = "Tunai";
 let activeReceipt = null;
 let currentMutationType = "add"; // 'add', 'withdraw', 'set'
 let historyPeriodFilter = "all"; // 'today', 'month', 'all'
+let remoteProductKeys = new Set();
+let pendingCloudProducts = [];
+let isSyncingCatalog = false;
+let autoCatalogSyncAttempted = false;
 let currentBalance = Number(localStorage.getItem("petshop_current_balance")) || 0;
 const DEFAULT_APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbxsJKPwgaCtZJ0PzZ4uIFd77jneCkeqmsAlB1sXREPKr1c_4BRCVVoyb8pHFNMVgVWdIg/exec";
 
@@ -74,6 +78,176 @@ function normalizeSatuan(rawSatuan, productName = "") {
     return "kg";
   }
   return "pcs";
+}
+
+function normalizeCategoryLabel(rawCat) {
+  const cat = String(rawCat || "Lainnya").trim();
+  if (!cat) return "Lainnya";
+  const lower = cat.toLowerCase();
+  if (lower.includes("obat")) return "Obat";
+  if (lower.includes("burung")) return "Burung";
+  if (lower.includes("ayam")) return "Ayam";
+  if (lower.includes("kucing")) return "Kucing";
+  if (lower.includes("ikan")) return "Ikan";
+  return cat.charAt(0).toUpperCase() + cat.slice(1).toLowerCase();
+}
+
+function normalizeProductNameKey(name) {
+  return String(name || "")
+    .toLowerCase()
+    .replace(/\bzak\b/g, "karung")
+    .replace(/[^a-z0-9]/g, "");
+}
+
+function normalizeProductKey(kategori, namaProduk) {
+  return `${normalizeCategoryLabel(kategori).toLowerCase()}::${normalizeProductNameKey(namaProduk)}`;
+}
+
+function getDeletedProductSet() {
+  const deletedList = JSON.parse(localStorage.getItem("petshop_deleted_product_ids") || "[]");
+  return new Set(deletedList.map(x => String(x || "").trim()));
+}
+
+function isProductDeleted(p, deletedSet) {
+  if (!p) return true;
+  if (deletedSet.has(String(p.id || "").trim())) return true;
+  if (deletedSet.has(normalizeProductKey(p.kategori, p.namaProduk))) return true;
+  return false;
+}
+
+function updateCatalogSyncStatusUI() {
+  const btn = document.getElementById("btn-sync-catalog-sheets");
+  const btnText = document.getElementById("btn-sync-catalog-sheets-text");
+  const banner = document.getElementById("katalog-sync-banner");
+  const bannerText = document.getElementById("katalog-sync-banner-text");
+  const count = pendingCloudProducts.length;
+
+  if (btn) {
+    if (isSyncingCatalog) {
+      btn.classList.remove("hidden");
+      btn.disabled = true;
+      if (btnText) btnText.innerText = "Menyinkronkan...";
+    } else if (count > 0) {
+      btn.classList.remove("hidden");
+      btn.disabled = false;
+      if (btnText) btnText.innerText = `Lengkapi ${count} ke Sheets`;
+    } else {
+      btn.classList.add("hidden");
+      btn.disabled = false;
+    }
+  }
+
+  if (banner) {
+    if (isSyncingCatalog) {
+      banner.classList.remove("hidden");
+      if (bannerText) bannerText.innerText = `Sedang mengirim ${count} produk yang belum ada ke Google Spreadsheet (data lama tetap aman)...`;
+    } else if (count > 0) {
+      banner.classList.remove("hidden");
+      if (bannerText) bannerText.innerText = `Ada ${count} produk (termasuk katalog lama / tambahan baru) yang belum tersimpan di Google Spreadsheet. Semua barang tetap tampil aman di aplikasi.`;
+    } else {
+      banner.classList.add("hidden");
+    }
+  }
+
+  if (window.lucide) lucide.createIcons();
+}
+
+function mergeCatalogProducts(remoteList = []) {
+  const custom = JSON.parse(localStorage.getItem("petshop_custom_products") || "[]");
+  const overrides = JSON.parse(localStorage.getItem("petshop_price_overrides") || "{}");
+  const deletedSet = getDeletedProductSet();
+
+  const mergedMap = new Map();
+  const nextRemoteKeys = new Set();
+
+  const buildItem = (raw, idx, source) => {
+    const cleanedName = sanitizeProductName(raw.namaProduk || raw.nama || "Produk");
+    const kat = normalizeCategoryLabel(raw.kategori || "Lainnya");
+    const rawSatuan = raw.satuanAsli || raw.satuan || "pcs";
+    const normSatuan = normalizeSatuan(raw.satuan || rawSatuan, cleanedName);
+    const id = raw.id || `${kat}_${idx + 1}`;
+    const key = normalizeProductKey(kat, cleanedName);
+
+    let finalPrice = Number(raw.hargaJual) || 0;
+    if (overrides[id] !== undefined && Number(overrides[id]) > 0) {
+      finalPrice = Number(overrides[id]);
+    } else if (overrides[key] !== undefined && Number(overrides[key]) > 0) {
+      finalPrice = Number(overrides[key]);
+    }
+
+    return {
+      key,
+      item: {
+        id,
+        kategori: kat,
+        namaProduk: cleanedName,
+        satuan: normSatuan,
+        satuanAsli: rawSatuan,
+        hargaJual: finalPrice,
+        hargaBeli: Number(raw.hargaBeli) || 0,
+        hargaBelumDiisi: Boolean(raw.hargaBelumDiisi || finalPrice <= 0),
+        catatan: raw.catatan || ""
+      },
+      source
+    };
+  };
+
+  // 1. Katalog dasar 78 produk (diprioritaskan paling bawah agar tidak pernah hilang)
+  defaultCatalog.forEach((p, idx) => {
+    const { key, item } = buildItem(p, idx, "default");
+    if (!isProductDeleted(item, deletedSet)) {
+      mergedMap.set(key, item);
+    }
+  });
+
+  // 2. Produk kustom lokal (menimpa default jika sama)
+  custom.forEach((p, idx) => {
+    const { key, item } = buildItem(p, idx, "custom");
+    if (!isProductDeleted(item, deletedSet)) {
+      mergedMap.set(key, item);
+    }
+  });
+
+  // 3. Produk terbaru dari Google Spreadsheet (prioritas tertinggi & anti duplikat)
+  const remoteOnlyEntries = [];
+  remoteList.forEach((p, idx) => {
+    const { key, item } = buildItem(p, idx, "remote");
+    if (!isProductDeleted(item, deletedSet)) {
+      nextRemoteKeys.add(key);
+      mergedMap.set(key, item);
+      remoteOnlyEntries.push({ key, item });
+    }
+  });
+
+  // Bersihkan produk custom lokal yang sudah terkonfirmasi ada di Google Spreadsheet agar tidak dobel
+  if (remoteList.length > 0) {
+    const remainingCustom = custom.filter(c => {
+      const k = normalizeProductKey(c.kategori, sanitizeProductName(c.namaProduk));
+      return !nextRemoteKeys.has(k) && !isProductDeleted(c, deletedSet);
+    });
+    if (remainingCustom.length !== custom.length) {
+      localStorage.setItem("petshop_custom_products", JSON.stringify(remainingCustom));
+    }
+  }
+
+  remoteProductKeys = nextRemoteKeys;
+
+  // Tampilkan produk custom/baru yang belum di Sheets di depan, lalu sisa katalog
+  const customFirst = [];
+  const rest = [];
+  mergedMap.forEach((item, key) => {
+    if (!nextRemoteKeys.has(key) && String(item.id).startsWith("custom_")) {
+      customFirst.push(item);
+    } else {
+      rest.push(item);
+    }
+  });
+  products = [...customFirst, ...rest];
+
+  // Hitung produk aktif yang belum ada di Google Spreadsheet
+  pendingCloudProducts = products.filter(p => !nextRemoteKeys.has(normalizeProductKey(p.kategori, p.namaProduk)));
+  updateCatalogSyncStatusUI();
+  return products;
 }
 
 const defaultCatalog = [
@@ -252,22 +426,7 @@ function setupKeyboardShortcuts() {
 }
 
 function loadStoredProducts() {
-  const custom = JSON.parse(localStorage.getItem("petshop_custom_products") || "[]");
-  const overrides = JSON.parse(localStorage.getItem("petshop_price_overrides") || "{}");
-  const deletedIds = JSON.parse(localStorage.getItem("petshop_deleted_product_ids") || "[]");
-  
-  const baseCatalog = defaultCatalog;
-  const all = [...baseCatalog, ...custom].filter(p => !deletedIds.includes(p.id));
-  
-  products = all.map(p => {
-    const cleanedName = sanitizeProductName(p.namaProduk);
-    const normSatuan = normalizeSatuan(p.satuan, cleanedName);
-    let finalPrice = p.hargaJual;
-    if (overrides[p.id] !== undefined) {
-      finalPrice = Number(overrides[p.id]);
-    }
-    return { ...p, namaProduk: cleanedName, satuan: normSatuan, hargaJual: finalPrice };
-  });
+  mergeCatalogProducts([]);
 }
 
 // FORMAT RUPIAH
@@ -625,20 +784,23 @@ function deleteProduct(productId) {
   const prodName = p.namaProduk;
   const prodCat = p.kategori;
 
-  // 1. Catat ID produk di petshop_deleted_product_ids
-  const deletedIds = JSON.parse(localStorage.getItem("petshop_deleted_product_ids") || "[]");
-  if (!deletedIds.includes(productId)) {
-    deletedIds.push(productId);
-    localStorage.setItem("petshop_deleted_product_ids", JSON.stringify(deletedIds));
-  }
+  const prodKey = normalizeProductKey(prodCat, prodName);
 
-  // 2. Hapus dari custom products jika ada
+  // 1. Catat ID dan kunci unik produk di petshop_deleted_product_ids agar tidak muncul kembali saat Smart Merge
+  const deletedIds = JSON.parse(localStorage.getItem("petshop_deleted_product_ids") || "[]");
+  if (!deletedIds.includes(productId)) deletedIds.push(productId);
+  if (!deletedIds.includes(prodKey)) deletedIds.push(prodKey);
+  localStorage.setItem("petshop_deleted_product_ids", JSON.stringify(deletedIds));
+
+  // 2. Hapus dari custom products jika ada (cocokkan ID atau kunci unik)
   let custom = JSON.parse(localStorage.getItem("petshop_custom_products") || "[]");
-  custom = custom.filter(x => x.id !== productId);
+  custom = custom.filter(x => x.id !== productId && normalizeProductKey(x.kategori, sanitizeProductName(x.namaProduk)) !== prodKey);
   localStorage.setItem("petshop_custom_products", JSON.stringify(custom));
 
-  // 3. Hapus dari state produk saat ini
-  products = products.filter(x => x.id !== productId);
+  // 3. Hapus dari state produk saat ini & daftar pending
+  products = products.filter(x => x.id !== productId && normalizeProductKey(x.kategori, x.namaProduk) !== prodKey);
+  pendingCloudProducts = pendingCloudProducts.filter(x => normalizeProductKey(x.kategori, x.namaProduk) !== prodKey);
+  updateCatalogSyncStatusUI();
 
   // 4. Hapus dari keranjang jika ada
   if (cart[productId]) {
@@ -1961,59 +2123,223 @@ function saveNewProduct() {
 
   if (hasError) return;
 
-  const unit = normalizeSatuan(rawUnit, name);
+  const cleanedName = sanitizeProductName(name);
+  const normCat = normalizeCategoryLabel(cat);
+  const unit = normalizeSatuan(rawUnit, cleanedName);
+  const prodKey = normalizeProductKey(normCat, cleanedName);
 
+  // Hapus dari daftar deleted jika pengguna sengaja menambahkan kembali produk yang sama
+  const deletedIds = JSON.parse(localStorage.getItem("petshop_deleted_product_ids") || "[]");
+  const filteredDeleted = deletedIds.filter(d => d !== prodKey);
+  if (filteredDeleted.length !== deletedIds.length) {
+    localStorage.setItem("petshop_deleted_product_ids", JSON.stringify(filteredDeleted));
+  }
+
+  const existingProduct = products.find(p => normalizeProductKey(p.kategori, p.namaProduk) === prodKey);
   const newProd = {
-    id: `custom_${Date.now()}`,
-    kategori: cat,
-    namaProduk: name,
+    id: existingProduct ? existingProduct.id : `custom_${Date.now()}`,
+    kategori: normCat,
+    namaProduk: cleanedName,
     satuan: unit,
-    hargaJual: price
+    satuanAsli: rawUnit,
+    hargaJual: price,
+    hargaBelumDiisi: false
   };
 
-  const custom = JSON.parse(localStorage.getItem("petshop_custom_products") || "[]");
-  custom.push(newProd);
+  // Deduplicate di localStorage custom products
+  const custom = JSON.parse(localStorage.getItem("petshop_custom_products") || "[]")
+    .filter(c => normalizeProductKey(c.kategori, sanitizeProductName(c.namaProduk)) !== prodKey);
+  custom.unshift(newProd);
   localStorage.setItem("petshop_custom_products", JSON.stringify(custom));
 
-  products.push(newProd);
+  // Perbarui daftar produk aktif tanpa menghilangkan barang lama & tanpa duplikat
+  products = [newProd, ...products.filter(p => normalizeProductKey(p.kategori, p.namaProduk) !== prodKey)];
+  if (!remoteProductKeys.has(prodKey)) {
+    pendingCloudProducts = [newProd, ...pendingCloudProducts.filter(p => normalizeProductKey(p.kategori, p.namaProduk) !== prodKey)];
+  }
+  updateCatalogSyncStatusUI();
   renderProducts();
   renderCatalogManager();
   closeAddProductModal();
 
-  // Kirim dan sinkronkan produk baru ke Google Spreadsheet
+  // Kirim dan sinkronkan produk baru ke Google Spreadsheet (prioritas GET agar respons terbaca nyata, fallback POST)
   const prodUrl = getProductUrl();
-  if (prodUrl) {
-    const syncBadge = document.getElementById("header-sync-badge");
-    if (syncBadge) {
-      syncBadge.classList.remove("hidden");
-      syncBadge.innerText = "Menambah ke Sheets...";
-    }
-    try {
-      fetch(prodUrl, {
-        method: "POST",
-        mode: "no-cors",
-        headers: { "Content-Type": "text/plain" },
-        body: JSON.stringify({
-          action: "add_product",
-          kategori: cat,
-          namaProduk: name,
-          satuan: unit,
-          hargaJual: price
-        })
-      }).then(() => {
-        if (syncBadge) {
-          syncBadge.innerText = "Produk Tersinkron!";
-          setTimeout(() => syncBadge.classList.add("hidden"), 3000);
-        }
-      }).catch(e => {
-        console.warn("Gagal kirim produk baru ke Google Sheets:", e);
-      });
-    } catch (e) {
-      console.warn("Gagal dispatch add_product:", e);
-    }
+  if (!prodUrl) {
+    alert(`Produk "${cleanedName}" tersimpan lokal di aplikasi.`);
+    return;
   }
 
-  alert(`Produk "${name}" (${unit}) berhasil ditambahkan dan disinkronkan ke Google Spreadsheet!`);
+  const syncBadge = document.getElementById("header-sync-badge");
+  if (syncBadge) {
+    syncBadge.classList.remove("hidden");
+    syncBadge.innerText = "Menambah ke Sheets...";
+  }
+
+  (async () => {
+    let syncedOk = false;
+    try {
+      const sep = prodUrl.includes("?") ? "&" : "?";
+      const getUrl = `${prodUrl}${sep}action=add_product&kategori=${encodeURIComponent(normCat)}&namaProduk=${encodeURIComponent(cleanedName)}&satuan=${encodeURIComponent(rawUnit)}&hargaJual=${encodeURIComponent(price)}&t=${Date.now()}`;
+      const res = await fetch(getUrl);
+      const data = await res.json();
+      if (data && data.success) {
+        syncedOk = true;
+        remoteProductKeys.add(prodKey);
+        pendingCloudProducts = pendingCloudProducts.filter(p => normalizeProductKey(p.kategori, p.namaProduk) !== prodKey);
+        const remainingCustom = JSON.parse(localStorage.getItem("petshop_custom_products") || "[]")
+          .filter(c => normalizeProductKey(c.kategori, sanitizeProductName(c.namaProduk)) !== prodKey);
+        localStorage.setItem("petshop_custom_products", JSON.stringify(remainingCustom));
+        if (data.id) {
+          products = products.map(p => normalizeProductKey(p.kategori, p.namaProduk) === prodKey ? { ...p, id: data.id } : p);
+        }
+        updateCatalogSyncStatusUI();
+        renderProducts();
+        renderCatalogManager();
+      } else {
+        throw new Error((data && data.message) || "Respons gagal dari Sheets");
+      }
+    } catch (getErr) {
+      try {
+        await fetch(prodUrl, {
+          method: "POST",
+          mode: "no-cors",
+          headers: { "Content-Type": "text/plain" },
+          body: JSON.stringify({
+            action: "add_product",
+            kategori: normCat,
+            namaProduk: cleanedName,
+            satuan: rawUnit,
+            hargaJual: price
+          })
+        });
+        console.warn("GET add_product gagal, fallback POST no-cors dijalankan:", getErr);
+      } catch (postErr) {
+        console.warn("Gagal kirim produk baru ke Google Sheets:", postErr);
+      }
+    }
+
+    if (syncBadge) {
+      syncBadge.innerText = syncedOk ? "Produk Tersinkron!" : "Tersimpan Lokal";
+      setTimeout(() => syncBadge.classList.add("hidden"), 3500);
+    }
+
+    if (syncedOk) {
+      // Jika sebelumnya masih ada produk lama yang belum masuk Sheets, pastikan ikut digabung
+      if (pendingCloudProducts.length > 0 && !isSyncingCatalog) {
+        syncMissingProductsToSheets(true);
+      }
+    } else {
+      alert(`Produk "${cleanedName}" tersimpan aman di aplikasi.\n\nPengiriman ke Google Spreadsheet belum terkonfirmasi (cek koneksi / URL Apps Script). Anda bisa menekan tombol "Lengkapi ke Sheets" di tab Katalog untuk menyinkronkan.`);
+    }
+  })();
+}
+
+async function syncMissingProductsToSheets(isAuto = false) {
+  const prodUrl = getProductUrl();
+  if (!prodUrl || isSyncingCatalog) return;
+
+  const missing = pendingCloudProducts.slice();
+  if (missing.length === 0) {
+    if (!isAuto) alert("Semua produk sudah lengkap di Google Spreadsheet!");
+    return;
+  }
+
+  isSyncingCatalog = true;
+  autoCatalogSyncAttempted = true;
+  updateCatalogSyncStatusUI();
+
+  const syncBadge = document.getElementById("header-sync-badge");
+  if (syncBadge) {
+    syncBadge.classList.remove("hidden");
+    syncBadge.innerText = `Melengkapi ${missing.length} produk...`;
+  }
+
+  let addedTotal = 0;
+  let usedFallback = false;
+  let successMsg = "";
+
+  try {
+    // 1. Coba endpoint massal non-destruktif sync_missing_products
+    const payload = missing.map(p => ({
+      kategori: p.kategori,
+      namaProduk: p.namaProduk,
+      satuan: p.satuanAsli || p.satuan || "pcs",
+      satuanAsli: p.satuanAsli || p.satuan || "pcs",
+      hargaJual: Number(p.hargaJual) || 0,
+      catatan: p.catatan || "Sinkron katalog otomatis"
+    }));
+
+    let batchOk = false;
+    try {
+      const res = await fetch(prodUrl, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain" },
+        body: JSON.stringify({
+          action: "sync_missing_products",
+          products: payload
+        })
+      });
+      const data = await res.json();
+      if (data && data.success) {
+        batchOk = true;
+        addedTotal = Number(data.addedCount) || 0;
+        successMsg = data.message || `Berhasil melengkapi ${addedTotal} produk ke Spreadsheet.`;
+      } else {
+        usedFallback = true;
+      }
+    } catch (e) {
+      usedFallback = true;
+    }
+
+    // 2. Fallback otomatis bila deployment Apps Script belum diupdate ke versi batch
+    if (!batchOk && usedFallback) {
+      const sep = prodUrl.includes("?") ? "&" : "?";
+      for (const p of missing) {
+        try {
+          const url = `${prodUrl}${sep}action=add_product&kategori=${encodeURIComponent(p.kategori)}&namaProduk=${encodeURIComponent(p.namaProduk)}&satuan=${encodeURIComponent(p.satuanAsli || p.satuan || "pcs")}&hargaJual=${encodeURIComponent(Number(p.hargaJual) || 0)}&t=${Date.now()}`;
+          const r = await fetch(url);
+          const j = await r.json();
+          if (j && j.success) {
+            addedTotal++;
+            remoteProductKeys.add(normalizeProductKey(p.kategori, p.namaProduk));
+          }
+        } catch (err) {
+          console.warn("Gagal sync item fallback:", p.namaProduk, err);
+        }
+      }
+      successMsg = `Berhasil menambahkan ${addedTotal} dari ${missing.length} produk yang belum ada ke Google Spreadsheet.`;
+    }
+
+    // Refresh daftar produk dari Sheets agar status sinkron & ID akurat
+    const refreshRes = await fetch(`${prodUrl}?action=products&t=${Date.now()}`);
+    const refreshData = await refreshRes.json();
+    if (refreshData && refreshData.success && Array.isArray(refreshData.products)) {
+      mergeCatalogProducts(refreshData.products);
+      renderProducts();
+      renderCatalogManager();
+    }
+
+    if (syncBadge) {
+      syncBadge.innerText = "Katalog Lengkap!";
+      setTimeout(() => syncBadge.classList.add("hidden"), 3500);
+    }
+
+    if (!isAuto && successMsg) {
+      alert(successMsg);
+    }
+  } catch (err) {
+    console.warn("Gagal melengkapi katalog ke Sheets:", err);
+    if (!isAuto) {
+      alert("Gagal menyinkronkan sebagian produk ke Spreadsheet. Silakan coba lagi atau perbarui kode Google Apps Script ke versi terbaru.");
+    }
+    if (syncBadge) {
+      syncBadge.innerText = "Sinkron Tertunda";
+      setTimeout(() => syncBadge.classList.add("hidden"), 3500);
+    }
+  } finally {
+    isSyncingCatalog = false;
+    updateCatalogSyncStatusUI();
+  }
 }
 
 // MODAL PENGATURAN TOKO & ATUR SALDO KAS
@@ -2265,53 +2591,16 @@ async function syncData() {
       const res = await fetch(`${pUrl}?action=products&t=${Date.now()}`);
       const data = await res.json();
       if (data && data.success && Array.isArray(data.products)) {
-        if (data.products.length === 0) {
-          // Spreadsheet berstatus kosong. Gunakan katalog baru
-          loadStoredProducts();
-          renderProducts();
-          renderCatalogManager();
-          console.log("[Sync] Spreadsheet kosong. Menampilkan katalog data pakan baru.");
-        } else {
-          localStorage.removeItem("petshop_clean_slate");
-          const custom = JSON.parse(localStorage.getItem("petshop_custom_products") || "[]");
-          const overrides = JSON.parse(localStorage.getItem("petshop_price_overrides") || "{}");
-          
-          // Tata ulang setiap objek produk agar properti kategori, harga, dan nama konsisten 100%
-          const syncedProducts = data.products.map((p, idx) => {
-            const cleanedName = sanitizeProductName(p.namaProduk || p.nama || "Produk");
-            const rawKat = String(p.kategori || "Lainnya").trim();
-            const formattedKategori = rawKat.charAt(0).toUpperCase() + rawKat.slice(1).toLowerCase();
-            const normSatuan = normalizeSatuan(p.satuan, cleanedName);
-            
-            let finalPrice = Number(p.hargaJual) || 0;
-            if (overrides[p.id] !== undefined && Number(overrides[p.id]) > 0) {
-              finalPrice = Number(overrides[p.id]);
-            }
+        localStorage.removeItem("petshop_clean_slate");
+        // Smart Merge: gabungkan data Google Sheets + 78 produk lama + produk custom lokal tanpa duplikat
+        mergeCatalogProducts(data.products);
+        renderProducts();
+        renderCatalogManager();
+        console.log(`[Sync] Smart Merge selesai: ${products.length} produk aktif (${data.products.length} dari Sheets, ${pendingCloudProducts.length} belum di Sheets).`);
 
-            return {
-              id: p.id || `${formattedKategori}_${idx + 1}`,
-              kategori: formattedKategori,
-              namaProduk: cleanedName,
-              satuan: normSatuan,
-              satuanAsli: p.satuanAsli || p.satuan || normSatuan,
-              hargaJual: finalPrice,
-              hargaBeli: Number(p.hargaBeli) || 0,
-              hargaBelumDiisi: Boolean(p.hargaBelumDiisi || finalPrice <= 0),
-              catatan: p.catatan || ""
-            };
-          });
-
-          // Gabungkan produk custom lokal jika ada
-          const formattedCustom = custom.map(c => ({
-            ...c,
-            namaProduk: sanitizeProductName(c.namaProduk),
-            satuan: normalizeSatuan(c.satuan, c.namaProduk)
-          }));
-
-          products = [...syncedProducts, ...formattedCustom];
-          renderProducts();
-          renderCatalogManager();
-          console.log(`[Sync] Berhasil menyinkronkan ${products.length} produk dari Spreadsheet.`);
+        // Otomatis lengkapi produk lama/lokal yang belum ada di Spreadsheet (non-destruktif, sekali per sesi)
+        if (pendingCloudProducts.length > 0 && !autoCatalogSyncAttempted && !isSyncingCatalog) {
+          syncMissingProductsToSheets(true);
         }
       }
     } catch (err) {
@@ -2427,6 +2716,12 @@ function doGet(e) {
   } else if (action === "setup_obat" || action === "buat_obat" || action === "isi_obat") {
     var resultMsg = buatSheetObatOtomatis();
     return jsonResponse({ success: true, message: resultMsg });
+  } else if (action === "sync_missing_products" || action === "merge_products") {
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var incomingRaw = (e && e.parameter && e.parameter.products) ? e.parameter.products : "[]";
+    var incomingItems = [];
+    try { incomingItems = JSON.parse(incomingRaw); } catch (ignore) {}
+    return jsonResponse(syncMissingProductsToSheets(ss, incomingItems));
   } else if (action === "hapus_modal" || action === "clean_modal" || action === "hapus_harga_modal") {
     var resultMsg = hapusKolomHargaModalOtomatis();
     return jsonResponse({ success: true, message: resultMsg });
@@ -2465,6 +2760,12 @@ function doPost(e) {
     if (requestData.action === "delete_product" || requestData.action === "hapus_produk") {
       var delRes = deleteProductFromSheets(ss, requestData);
       return jsonResponse(delRes);
+    }
+
+    // 0D. Aksi Sinkronisasi Gabung Aman (Non-Destruktif): hanya tambah produk yang belum ada
+    if (requestData.action === "sync_missing_products" || requestData.action === "merge_products" || requestData.action === "batch_add_products") {
+      var syncRes = syncMissingProductsToSheets(ss, requestData.products || []);
+      return jsonResponse(syncRes);
     }
 
     var salesSheet = ensureSalesSheetWithHeaders(ss);
@@ -4001,7 +4302,7 @@ function updateProductPriceInSheets(ss, data) {
 
   for (var i = 0; i < categories.length; i++) {
     var catName = categories[i];
-    var sheet = ss.getSheetByName(catName);
+    var sheet = findSheetByNameIgnoreCase(ss, catName);
     if (!sheet) continue;
 
     var values = sheet.getDataRange().getValues();
@@ -4013,7 +4314,7 @@ function updateProductPriceInSheets(ss, data) {
       colMap[String(headerRow[c]).trim().toLowerCase()] = c;
     }
 
-    var idxNama = findColumnIndex(colMap, ["nama produk", "nama barang", "produk", "barang"]);
+    var idxNama = findColumnIndex(colMap, ["nama produk", "nama barang", "produk", "barang", "nama"]);
     var idxHargaJual = findColumnIndex(colMap, ["harga jual", "harga jual (per satuan)", "harga"]);
 
     if (idxNama < 0 || idxHargaJual < 0) continue;
@@ -4022,15 +4323,17 @@ function updateProductPriceInSheets(ss, data) {
       var rowName = String(values[r][idxNama] || "").trim();
       var cleanTarget = sanitizeNameForMatch(targetName);
       var cleanRow = sanitizeNameForMatch(rowName);
+      var actualSheetName = sheet.getName();
 
       var isMatch = (cleanRow && cleanTarget && cleanRow === cleanTarget) ||
-                    (productId && productId.toLowerCase() === (catName + "_" + r).toLowerCase());
+                    (productId && productId.toLowerCase() === (catName + "_" + r).toLowerCase()) ||
+                    (productId && productId.toLowerCase() === (actualSheetName + "_" + r).toLowerCase());
 
       if (isMatch) {
         sheet.getRange(r + 1, idxHargaJual + 1).setValue(newPrice);
         sheet.getRange(r + 1, idxHargaJual + 1).setNumberFormat('"Rp"#,##0');
         found = true;
-        matchedCat = catName;
+        matchedCat = actualSheetName;
         matchedRow = r + 1;
         break;
       }
@@ -4057,7 +4360,7 @@ function updateProductPriceInSheets(ss, data) {
     return {
       success: true,
       message: "Produk belum terdaftar di spreadsheet, otomatis ditambahkan: " + addRes.message,
-      kategori: targetCat || "Lainnya",
+      kategori: addRes.kategori || targetCat || "Lainnya",
       namaProduk: targetName,
       hargaJual: newPrice
     };
@@ -4065,17 +4368,17 @@ function updateProductPriceInSheets(ss, data) {
 }
 
 function addProductToSheets(ss, data) {
-  var cat = String(data.kategori || data.category || "Lainnya").trim();
-  cat = cat.charAt(0).toUpperCase() + cat.slice(1).toLowerCase();
+  var cat = normalizeCategoryLabel(data.kategori || data.category || "Lainnya");
   var name = String(data.namaProduk || data.nama || "").trim();
   var unit = String(data.satuan || data.unit || "pcs").trim();
   var price = Number(data.hargaJual || data.harga || data.price) || 0;
+  var noteText = String(data.catatan || data.keterangan || "Ditambahkan dari Kasir").trim();
 
   if (!name) {
     return { success: false, message: "Nama produk tidak boleh kosong" };
   }
 
-  var sheet = ss.getSheetByName(cat);
+  var sheet = findSheetByNameIgnoreCase(ss, cat);
   if (!sheet) {
     sheet = ss.insertSheet(cat);
     sheet.appendRow(["NO", "NAMA BARANG", "SATUAN", "HARGA JUAL", "KETERANGAN"]);
@@ -4083,6 +4386,7 @@ function addProductToSheets(ss, data) {
     sheet.setFrozenRows(1);
   }
 
+  var actualCatName = sheet.getName();
   var values = sheet.getDataRange().getValues();
   var colMap = {};
   if (values.length > 0) {
@@ -4092,45 +4396,197 @@ function addProductToSheets(ss, data) {
     }
   }
 
-  var idxNama = findColumnIndex(colMap, ["nama produk", "nama barang", "produk", "barang"]);
+  var idxNo = findColumnIndex(colMap, ["no", "nomor", "#"]);
+  var idxNama = findColumnIndex(colMap, ["nama produk", "nama barang", "produk", "barang", "nama"]);
+  var idxSatuan = findColumnIndex(colMap, ["satuan", "unit"]);
   var idxHargaJual = findColumnIndex(colMap, ["harga jual", "harga jual (per satuan)", "harga"]);
+  var idxKet = findColumnIndex(colMap, ["keterangan", "catatan", "note"]);
 
-  if (idxNama >= 0 && values.length > 1) {
+  if (idxNama < 0) {
+    // Jika sheet ada tapi header belum standar, tambahkan header standar jika kosong
+    if (sheet.getLastRow() === 0) {
+      sheet.appendRow(["NO", "NAMA BARANG", "SATUAN", "HARGA JUAL", "KETERANGAN"]);
+      formatHeaderRow(sheet, 5);
+      sheet.setFrozenRows(1);
+    }
+    idxNo = 0;
+    idxNama = 1;
+    idxSatuan = 2;
+    idxHargaJual = 3;
+    idxKet = 4;
+  }
+
+  if (values.length > 1) {
+    var targetKey = sanitizeNameForMatch(name);
     for (var r = 1; r < values.length; r++) {
       var rowName = String(values[r][idxNama] || "").trim();
-      if (sanitizeNameForMatch(rowName) === sanitizeNameForMatch(name)) {
-        if (idxHargaJual >= 0 && price > 0) {
+      if (rowName && sanitizeNameForMatch(rowName) === targetKey) {
+        if (idxHargaJual >= 0 && price > 0 && data.skipUpdateIfExists !== true) {
           sheet.getRange(r + 1, idxHargaJual + 1).setValue(price);
           sheet.getRange(r + 1, idxHargaJual + 1).setNumberFormat('"Rp"#,##0');
         }
         return {
           success: true,
-          message: "Produk sudah ada di tab " + cat + ", harga jual diperbarui menjadi Rp " + price,
+          skipped: (data.skipUpdateIfExists === true),
+          id: actualCatName + "_" + r,
+          message: data.skipUpdateIfExists === true
+            ? "Produk '" + name + "' sudah ada di tab " + actualCatName
+            : "Produk sudah ada di tab " + actualCatName + ", harga jual diperbarui menjadi Rp " + price,
           kategori: cat,
-          namaProduk: name,
+          namaProduk: rowName,
+          satuan: unit,
           hargaJual: price
         };
       }
     }
   }
 
+  var maxCols = Math.max(5, (values[0] ? values[0].length : 5));
+  var rowData = [];
+  for (var col = 0; col < maxCols; col++) { rowData.push(""); }
   var nextNo = Math.max(1, sheet.getLastRow());
-  var rowData = [nextNo, name, unit, price, "Ditambahkan dari Kasir"];
+  if (idxNo >= 0) rowData[idxNo] = nextNo;
+  if (idxNama >= 0) rowData[idxNama] = name;
+  if (idxSatuan >= 0) rowData[idxSatuan] = unit;
+  if (idxHargaJual >= 0) rowData[idxHargaJual] = price;
+  if (idxKet >= 0) rowData[idxKet] = noteText;
   sheet.appendRow(rowData);
 
   var newRowIdx = sheet.getLastRow();
   try {
-    sheet.getRange(newRowIdx, 4).setNumberFormat('"Rp"#,##0');
-    sheet.autoResizeColumns(1, 5);
+    if (idxHargaJual >= 0) {
+      sheet.getRange(newRowIdx, idxHargaJual + 1).setNumberFormat('"Rp"#,##0');
+    }
+    sheet.autoResizeColumns(1, Math.min(5, maxCols));
   } catch (err) {}
 
   return {
     success: true,
-    message: "Produk '" + name + "' berhasil ditambahkan ke tab " + cat + " (baris " + newRowIdx + ")",
+    skipped: false,
+    id: actualCatName + "_" + (newRowIdx - 1),
+    message: "Produk '" + name + "' berhasil ditambahkan ke tab " + actualCatName + " (baris " + newRowIdx + ")",
     kategori: cat,
     namaProduk: name,
     satuan: unit,
     hargaJual: price
+  };
+}
+
+function syncMissingProductsToSheets(ss, items) {
+  if (!Array.isArray(items) || items.length === 0) {
+    return { success: true, addedCount: 0, skippedCount: 0, message: "Tidak ada produk baru untuk disinkronkan." };
+  }
+
+  var grouped = {};
+  for (var i = 0; i < items.length; i++) {
+    var raw = items[i];
+    if (!raw) continue;
+    var name = String(raw.namaProduk || raw.nama || "").trim();
+    if (!name) continue;
+    var cat = normalizeCategoryLabel(raw.kategori || raw.category || "Lainnya");
+    if (!grouped[cat]) grouped[cat] = [];
+    grouped[cat].push({
+      namaProduk: name,
+      satuan: String(raw.satuanAsli || raw.satuan || "pcs").trim() || "pcs",
+      hargaJual: Number(raw.hargaJual || raw.harga || raw.price) || 0,
+      catatan: String(raw.catatan || raw.keterangan || "Sinkron katalog otomatis").trim()
+    });
+  }
+
+  var addedCount = 0;
+  var skippedCount = 0;
+  var cats = Object.keys(grouped);
+
+  for (var cIdx = 0; cIdx < cats.length; cIdx++) {
+    var cat = cats[cIdx];
+    var list = grouped[cat];
+    var sheet = findSheetByNameIgnoreCase(ss, cat);
+    if (!sheet) {
+      sheet = ss.insertSheet(cat);
+      sheet.appendRow(["NO", "NAMA BARANG", "SATUAN", "HARGA JUAL", "KETERANGAN"]);
+      formatHeaderRow(sheet, 5);
+      sheet.setFrozenRows(1);
+    }
+
+    var values = sheet.getDataRange().getValues();
+    var colMap = {};
+    if (values.length > 0) {
+      for (var c = 0; c < values[0].length; c++) {
+        colMap[String(values[0][c]).trim().toLowerCase()] = c;
+      }
+    }
+
+    var idxNo = findColumnIndex(colMap, ["no", "nomor", "#"]);
+    var idxNama = findColumnIndex(colMap, ["nama produk", "nama barang", "produk", "barang", "nama"]);
+    var idxSatuan = findColumnIndex(colMap, ["satuan", "unit"]);
+    var idxHargaJual = findColumnIndex(colMap, ["harga jual", "harga jual (per satuan)", "harga"]);
+    var idxKet = findColumnIndex(colMap, ["keterangan", "catatan", "note"]);
+
+    if (idxNama < 0) {
+      if (sheet.getLastRow() === 0) {
+        sheet.appendRow(["NO", "NAMA BARANG", "SATUAN", "HARGA JUAL", "KETERANGAN"]);
+        formatHeaderRow(sheet, 5);
+        sheet.setFrozenRows(1);
+        values = sheet.getDataRange().getValues();
+      }
+      idxNo = 0;
+      idxNama = 1;
+      idxSatuan = 2;
+      idxHargaJual = 3;
+      idxKet = 4;
+    }
+
+    var existingKeys = {};
+    for (var r = 1; r < values.length; r++) {
+      var existingName = String(values[r][idxNama] || "").trim();
+      if (existingName) {
+        existingKeys[sanitizeNameForMatch(existingName)] = true;
+      }
+    }
+
+    var maxCols = Math.max(5, (values[0] ? values[0].length : 5));
+    var rowsToAppend = [];
+    var currentNo = Math.max(1, sheet.getLastRow());
+
+    for (var j = 0; j < list.length; j++) {
+      var it = list[j];
+      var key = sanitizeNameForMatch(it.namaProduk);
+      if (!key || existingKeys[key]) {
+        skippedCount++;
+        continue;
+      }
+      existingKeys[key] = true;
+
+      var rowData = [];
+      for (var col = 0; col < maxCols; col++) { rowData.push(""); }
+      if (idxNo >= 0) rowData[idxNo] = currentNo++;
+      if (idxNama >= 0) rowData[idxNama] = it.namaProduk;
+      if (idxSatuan >= 0) rowData[idxSatuan] = it.satuan;
+      if (idxHargaJual >= 0) rowData[idxHargaJual] = it.hargaJual;
+      if (idxKet >= 0) rowData[idxKet] = it.catatan;
+      rowsToAppend.push(rowData);
+    }
+
+    if (rowsToAppend.length > 0) {
+      var startRow = sheet.getLastRow() + 1;
+      sheet.getRange(startRow, 1, rowsToAppend.length, maxCols).setValues(rowsToAppend);
+      try {
+        if (idxHargaJual >= 0) {
+          sheet.getRange(startRow, idxHargaJual + 1, rowsToAppend.length, 1).setNumberFormat('"Rp"#,##0');
+        }
+        sheet.autoResizeColumns(1, Math.min(5, maxCols));
+      } catch (err) {}
+      addedCount += rowsToAppend.length;
+    }
+  }
+
+  return {
+    success: true,
+    addedCount: addedCount,
+    skippedCount: skippedCount,
+    message: addedCount > 0
+      ? "Berhasil menambahkan " + addedCount + " produk yang belum ada ke Google Spreadsheet (" + skippedCount + " sudah ada, data lama tetap aman)."
+      : "Semua produk sudah lengkap di Google Spreadsheet."
   };
 }
 
@@ -4145,15 +4601,15 @@ function deleteProductFromSheets(ss, data) {
 
   var sheetsToSearch = [];
   if (targetCat) {
-    var s = ss.getSheetByName(targetCat);
+    var s = findSheetByNameIgnoreCase(ss, targetCat);
     if (s) sheetsToSearch.push(s);
   }
   if (sheetsToSearch.length === 0) {
     var allSheets = ss.getSheets();
     for (var i = 0; i < allSheets.length; i++) {
       var sh = allSheets[i];
-      var n = sh.getName();
-      if (n !== "Penjualan" && n !== "Rekap" && n !== "Summary") {
+      var n = sh.getName().trim().toLowerCase();
+      if (n !== "penjualan" && n !== "rekap" && n !== "summary" && n !== "laporan") {
         sheetsToSearch.push(sh);
       }
     }
@@ -4175,7 +4631,7 @@ function deleteProductFromSheets(ss, data) {
       colMap[String(headerRow[c]).trim().toLowerCase()] = c;
     }
 
-    var idxNama = findColumnIndex(colMap, ["nama produk", "nama barang", "produk", "barang"]);
+    var idxNama = findColumnIndex(colMap, ["nama produk", "nama barang", "produk", "barang", "nama"]);
     if (idxNama < 0) continue;
 
     for (var r = values.length - 1; r >= 1; r--) {
@@ -4214,9 +4670,41 @@ function deleteProductFromSheets(ss, data) {
   }
 }
 
+function findSheetByNameIgnoreCase(ss, targetName) {
+  var direct = ss.getSheetByName(targetName);
+  if (direct) return direct;
+  var lowerTarget = String(targetName || "").trim().toLowerCase();
+  if (!lowerTarget) return null;
+  var allSheets = ss.getSheets();
+  for (var i = 0; i < allSheets.length; i++) {
+    var sName = allSheets[i].getName().trim().toLowerCase();
+    if (sName === lowerTarget) return allSheets[i];
+  }
+  for (var j = 0; j < allSheets.length; j++) {
+    var sName2 = allSheets[j].getName().trim().toLowerCase();
+    if (sName2.indexOf(lowerTarget) >= 0 && sName2 !== "penjualan" && sName2 !== "rekap" && sName2 !== "summary") {
+      return allSheets[j];
+    }
+  }
+  return null;
+}
+
+function normalizeCategoryLabel(raw) {
+  var cat = String(raw || "Lainnya").trim();
+  if (!cat) return "Lainnya";
+  var lower = cat.toLowerCase();
+  if (lower.indexOf("obat") >= 0) return "Obat";
+  if (lower.indexOf("burung") >= 0) return "Burung";
+  if (lower.indexOf("ayam") >= 0) return "Ayam";
+  if (lower.indexOf("kucing") >= 0) return "Kucing";
+  if (lower.indexOf("ikan") >= 0) return "Ikan";
+  return cat.charAt(0).toUpperCase() + cat.slice(1).toLowerCase();
+}
+
 function sanitizeNameForMatch(str) {
   return String(str || "")
     .toLowerCase()
+    .replace(/\\bzak\\b/g, "karung")
     .replace(/[^a-z0-9]/g, "");
 }
 `;

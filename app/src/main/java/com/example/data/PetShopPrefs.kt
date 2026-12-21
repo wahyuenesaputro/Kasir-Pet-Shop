@@ -165,15 +165,27 @@ class PetShopPrefs(context: Context) {
         prefs.edit().putString(KEY_CUSTOM_PRODUCTS_JSON, jsonArray.toString()).apply()
     }
 
-    // === CRUD: Daftar ID Produk yang Dihapus ===
+    // === CRUD: Daftar ID & Kunci Unik Produk yang Dihapus ===
     fun getDeletedProductIds(): Set<String> {
         return prefs.getStringSet(KEY_DELETED_PRODUCT_IDS, emptySet()) ?: emptySet()
     }
 
     fun addDeletedProductId(id: String) {
         val current = getDeletedProductIds().toMutableSet()
-        current.add(id)
+        current.add(id.trim())
         prefs.edit().putStringSet(KEY_DELETED_PRODUCT_IDS, current).apply()
+    }
+
+    fun removeDeletedProductId(id: String) {
+        val current = getDeletedProductIds().toMutableSet()
+        if (current.remove(id.trim())) {
+            prefs.edit().putStringSet(KEY_DELETED_PRODUCT_IDS, current).apply()
+        }
+    }
+
+    fun isProductDeleted(product: Product, deletedSet: Set<String> = getDeletedProductIds()): Boolean {
+        val key = com.example.model.productIdentityKey(product.kategori, product.namaProduk)
+        return deletedSet.contains(product.id.trim()) || deletedSet.contains(key)
     }
 
     // === CRUD: Modifikasi Produk Bawaan (Nama, Kategori, Satuan, Harga) ===

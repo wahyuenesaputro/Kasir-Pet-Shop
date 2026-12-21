@@ -279,6 +279,9 @@ fun KasirScreen(
                             // Tab 2: Manajemen Master Katalog Produk (CRUD)
                             CatalogCrudScreen(
                                 products = uiState.products,
+                                pendingCloudCount = uiState.pendingCloudProductsCount,
+                                isSyncingCatalog = uiState.isSyncingCatalog,
+                                onSyncCatalogToSheets = { viewModel.syncMissingProductsToSheets() },
                                 onOpenAddProductDialog = { viewModel.openAddProductDialog() },
                                 onOpenEditProductDialog = { prod -> viewModel.openEditProductCrudDialog(prod) },
                                 onOpenDeleteProductDialog = { prod -> viewModel.openDeleteProductDialog(prod) }

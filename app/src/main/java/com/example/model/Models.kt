@@ -97,3 +97,27 @@ fun formatQuantity(qty: Double): String {
         String.format(Locale.GERMANY, "%.2f", qty).trimEnd('0').trimEnd(',')
     }
 }
+
+fun normalizeCategoryLabel(raw: String): String {
+    val cat = raw.trim()
+    if (cat.isEmpty()) return "Lainnya"
+    val lower = cat.lowercase(Locale.ROOT)
+    return when {
+        lower.contains("obat") -> "Obat"
+        lower.contains("burung") -> "Burung"
+        lower.contains("ayam") -> "Ayam"
+        lower.contains("kucing") -> "Kucing"
+        lower.contains("ikan") -> "Ikan"
+        else -> cat.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.ROOT) else it.toString() }
+    }
+}
+
+fun normalizeProductNameKey(name: String): String {
+    return name.lowercase(Locale.ROOT)
+        .replace(Regex("\\bzak\\b"), "karung")
+        .replace(Regex("[^a-z0-9]"), "")
+}
+
+fun productIdentityKey(kategori: String, namaProduk: String): String {
+    return "${normalizeCategoryLabel(kategori).lowercase(Locale.ROOT)}::${normalizeProductNameKey(namaProduk)}"
+}

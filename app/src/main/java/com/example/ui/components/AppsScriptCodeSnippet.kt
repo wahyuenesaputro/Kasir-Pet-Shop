@@ -64,6 +64,12 @@ function doGet(e) {
   } else if (action === "setup_obat" || action === "buat_obat" || action === "isi_obat") {
     var resultMsg = buatSheetObatOtomatis();
     return jsonResponse({ success: true, message: resultMsg });
+  } else if (action === "sync_missing_products" || action === "merge_products") {
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var incomingRaw = (e && e.parameter && e.parameter.products) ? e.parameter.products : "[]";
+    var incomingItems = [];
+    try { incomingItems = JSON.parse(incomingRaw); } catch (ignore) {}
+    return jsonResponse(syncMissingProductsToSheets(ss, incomingItems));
   } else if (action === "hapus_modal" || action === "clean_modal" || action === "hapus_harga_modal") {
     var resultMsg = hapusKolomHargaModalOtomatis();
     return jsonResponse({ success: true, message: resultMsg });
@@ -102,6 +108,12 @@ function doPost(e) {
     if (requestData.action === "delete_product" || requestData.action === "hapus_produk") {
       var delRes = deleteProductFromSheets(ss, requestData);
       return jsonResponse(delRes);
+    }
+
+    // 0D. Aksi Sinkronisasi Gabung Aman (Non-Destruktif): hanya tambah produk yang belum ada
+    if (requestData.action === "sync_missing_products" || requestData.action === "merge_products" || requestData.action === "batch_add_products") {
+      var syncRes = syncMissingProductsToSheets(ss, requestData.products || []);
+      return jsonResponse(syncRes);
     }
 
     var salesSheet = ensureSalesSheetWithHeaders(ss);
@@ -1638,7 +1650,7 @@ function updateProductPriceInSheets(ss, data) {
 
   for (var i = 0; i < categories.length; i++) {
     var catName = categories[i];
-    var sheet = ss.getSheetByName(catName);
+    var sheet = findSheetByNameIgnoreCase(ss, catName);
     if (!sheet) continue;
 
     var values = sheet.getDataRange().getValues();
@@ -1650,7 +1662,7 @@ function updateProductPriceInSheets(ss, data) {
       colMap[String(headerRow[c]).trim().toLowerCase()] = c;
     }
 
-    var idxNama = findColumnIndex(colMap, ["nama produk", "nama barang", "produk", "barang"]);
+    var idxNama = findColumnIndex(colMap, ["nama produk", "nama barang", "produk", "barang", "nama"]);
     var idxHargaJual = findColumnIndex(colMap, ["harga jual", "harga jual (per satuan)", "harga"]);
 
     if (idxNama < 0 || idxHargaJual < 0) continue;
@@ -1659,15 +1671,17 @@ function updateProductPriceInSheets(ss, data) {
       var rowName = String(values[r][idxNama] || "").trim();
       var cleanTarget = sanitizeNameForMatch(targetName);
       var cleanRow = sanitizeNameForMatch(rowName);
+      var actualSheetName = sheet.getName();
 
       var isMatch = (cleanRow && cleanTarget && cleanRow === cleanTarget) ||
-                    (productId && productId.toLowerCase() === (catName + "_" + r).toLowerCase());
+                    (productId && productId.toLowerCase() === (catName + "_" + r).toLowerCase()) ||
+                    (productId && productId.toLowerCase() === (actualSheetName + "_" + r).toLowerCase());
 
       if (isMatch) {
         sheet.getRange(r + 1, idxHargaJual + 1).setValue(newPrice);
         sheet.getRange(r + 1, idxHargaJual + 1).setNumberFormat('"Rp"#,##0');
         found = true;
-        matchedCat = catName;
+        matchedCat = actualSheetName;
         matchedRow = r + 1;
         break;
       }
@@ -1694,7 +1708,7 @@ function updateProductPriceInSheets(ss, data) {
     return {
       success: true,
       message: "Produk belum terdaftar di spreadsheet, otomatis ditambahkan: " + addRes.message,
-      kategori: targetCat || "Lainnya",
+      kategori: addRes.kategori || targetCat || "Lainnya",
       namaProduk: targetName,
       hargaJual: newPrice
     };
@@ -1702,17 +1716,17 @@ function updateProductPriceInSheets(ss, data) {
 }
 
 function addProductToSheets(ss, data) {
-  var cat = String(data.kategori || data.category || "Lainnya").trim();
-  cat = cat.charAt(0).toUpperCase() + cat.slice(1).toLowerCase();
+  var cat = normalizeCategoryLabel(data.kategori || data.category || "Lainnya");
   var name = String(data.namaProduk || data.nama || "").trim();
   var unit = String(data.satuan || data.unit || "pcs").trim();
   var price = Number(data.hargaJual || data.harga || data.price) || 0;
+  var noteText = String(data.catatan || data.keterangan || "Ditambahkan dari Kasir").trim();
 
   if (!name) {
     return { success: false, message: "Nama produk tidak boleh kosong" };
   }
 
-  var sheet = ss.getSheetByName(cat);
+  var sheet = findSheetByNameIgnoreCase(ss, cat);
   if (!sheet) {
     sheet = ss.insertSheet(cat);
     sheet.appendRow(["NO", "NAMA BARANG", "SATUAN", "HARGA JUAL", "KETERANGAN"]);
@@ -1720,6 +1734,7 @@ function addProductToSheets(ss, data) {
     sheet.setFrozenRows(1);
   }
 
+  var actualCatName = sheet.getName();
   var values = sheet.getDataRange().getValues();
   var colMap = {};
   if (values.length > 0) {
@@ -1729,45 +1744,197 @@ function addProductToSheets(ss, data) {
     }
   }
 
-  var idxNama = findColumnIndex(colMap, ["nama produk", "nama barang", "produk", "barang"]);
+  var idxNo = findColumnIndex(colMap, ["no", "nomor", "#"]);
+  var idxNama = findColumnIndex(colMap, ["nama produk", "nama barang", "produk", "barang", "nama"]);
+  var idxSatuan = findColumnIndex(colMap, ["satuan", "unit"]);
   var idxHargaJual = findColumnIndex(colMap, ["harga jual", "harga jual (per satuan)", "harga"]);
+  var idxKet = findColumnIndex(colMap, ["keterangan", "catatan", "note"]);
 
-  if (idxNama >= 0 && values.length > 1) {
+  if (idxNama < 0) {
+    // Jika sheet ada tapi header belum standar, tambahkan header standar jika kosong
+    if (sheet.getLastRow() === 0) {
+      sheet.appendRow(["NO", "NAMA BARANG", "SATUAN", "HARGA JUAL", "KETERANGAN"]);
+      formatHeaderRow(sheet, 5);
+      sheet.setFrozenRows(1);
+    }
+    idxNo = 0;
+    idxNama = 1;
+    idxSatuan = 2;
+    idxHargaJual = 3;
+    idxKet = 4;
+  }
+
+  if (values.length > 1) {
+    var targetKey = sanitizeNameForMatch(name);
     for (var r = 1; r < values.length; r++) {
       var rowName = String(values[r][idxNama] || "").trim();
-      if (sanitizeNameForMatch(rowName) === sanitizeNameForMatch(name)) {
-        if (idxHargaJual >= 0 && price > 0) {
+      if (rowName && sanitizeNameForMatch(rowName) === targetKey) {
+        if (idxHargaJual >= 0 && price > 0 && data.skipUpdateIfExists !== true) {
           sheet.getRange(r + 1, idxHargaJual + 1).setValue(price);
           sheet.getRange(r + 1, idxHargaJual + 1).setNumberFormat('"Rp"#,##0');
         }
         return {
           success: true,
-          message: "Produk sudah ada di tab " + cat + ", harga jual diperbarui menjadi Rp " + price,
+          skipped: (data.skipUpdateIfExists === true),
+          id: actualCatName + "_" + r,
+          message: data.skipUpdateIfExists === true
+            ? "Produk '" + name + "' sudah ada di tab " + actualCatName
+            : "Produk sudah ada di tab " + actualCatName + ", harga jual diperbarui menjadi Rp " + price,
           kategori: cat,
-          namaProduk: name,
+          namaProduk: rowName,
+          satuan: unit,
           hargaJual: price
         };
       }
     }
   }
 
+  var maxCols = Math.max(5, (values[0] ? values[0].length : 5));
+  var rowData = [];
+  for (var col = 0; col < maxCols; col++) { rowData.push(""); }
   var nextNo = Math.max(1, sheet.getLastRow());
-  var rowData = [nextNo, name, unit, price, "Ditambahkan dari Kasir"];
+  if (idxNo >= 0) rowData[idxNo] = nextNo;
+  if (idxNama >= 0) rowData[idxNama] = name;
+  if (idxSatuan >= 0) rowData[idxSatuan] = unit;
+  if (idxHargaJual >= 0) rowData[idxHargaJual] = price;
+  if (idxKet >= 0) rowData[idxKet] = noteText;
   sheet.appendRow(rowData);
 
   var newRowIdx = sheet.getLastRow();
   try {
-    sheet.getRange(newRowIdx, 4).setNumberFormat('"Rp"#,##0');
-    sheet.autoResizeColumns(1, 5);
+    if (idxHargaJual >= 0) {
+      sheet.getRange(newRowIdx, idxHargaJual + 1).setNumberFormat('"Rp"#,##0');
+    }
+    sheet.autoResizeColumns(1, Math.min(5, maxCols));
   } catch (err) {}
 
   return {
     success: true,
-    message: "Produk '" + name + "' berhasil ditambahkan ke tab " + cat + " (baris " + newRowIdx + ")",
+    skipped: false,
+    id: actualCatName + "_" + (newRowIdx - 1),
+    message: "Produk '" + name + "' berhasil ditambahkan ke tab " + actualCatName + " (baris " + newRowIdx + ")",
     kategori: cat,
     namaProduk: name,
     satuan: unit,
     hargaJual: price
+  };
+}
+
+function syncMissingProductsToSheets(ss, items) {
+  if (!Array.isArray(items) || items.length === 0) {
+    return { success: true, addedCount: 0, skippedCount: 0, message: "Tidak ada produk baru untuk disinkronkan." };
+  }
+
+  var grouped = {};
+  for (var i = 0; i < items.length; i++) {
+    var raw = items[i];
+    if (!raw) continue;
+    var name = String(raw.namaProduk || raw.nama || "").trim();
+    if (!name) continue;
+    var cat = normalizeCategoryLabel(raw.kategori || raw.category || "Lainnya");
+    if (!grouped[cat]) grouped[cat] = [];
+    grouped[cat].push({
+      namaProduk: name,
+      satuan: String(raw.satuanAsli || raw.satuan || "pcs").trim() || "pcs",
+      hargaJual: Number(raw.hargaJual || raw.harga || raw.price) || 0,
+      catatan: String(raw.catatan || raw.keterangan || "Sinkron katalog otomatis").trim()
+    });
+  }
+
+  var addedCount = 0;
+  var skippedCount = 0;
+  var cats = Object.keys(grouped);
+
+  for (var cIdx = 0; cIdx < cats.length; cIdx++) {
+    var cat = cats[cIdx];
+    var list = grouped[cat];
+    var sheet = findSheetByNameIgnoreCase(ss, cat);
+    if (!sheet) {
+      sheet = ss.insertSheet(cat);
+      sheet.appendRow(["NO", "NAMA BARANG", "SATUAN", "HARGA JUAL", "KETERANGAN"]);
+      formatHeaderRow(sheet, 5);
+      sheet.setFrozenRows(1);
+    }
+
+    var values = sheet.getDataRange().getValues();
+    var colMap = {};
+    if (values.length > 0) {
+      for (var c = 0; c < values[0].length; c++) {
+        colMap[String(values[0][c]).trim().toLowerCase()] = c;
+      }
+    }
+
+    var idxNo = findColumnIndex(colMap, ["no", "nomor", "#"]);
+    var idxNama = findColumnIndex(colMap, ["nama produk", "nama barang", "produk", "barang", "nama"]);
+    var idxSatuan = findColumnIndex(colMap, ["satuan", "unit"]);
+    var idxHargaJual = findColumnIndex(colMap, ["harga jual", "harga jual (per satuan)", "harga"]);
+    var idxKet = findColumnIndex(colMap, ["keterangan", "catatan", "note"]);
+
+    if (idxNama < 0) {
+      if (sheet.getLastRow() === 0) {
+        sheet.appendRow(["NO", "NAMA BARANG", "SATUAN", "HARGA JUAL", "KETERANGAN"]);
+        formatHeaderRow(sheet, 5);
+        sheet.setFrozenRows(1);
+        values = sheet.getDataRange().getValues();
+      }
+      idxNo = 0;
+      idxNama = 1;
+      idxSatuan = 2;
+      idxHargaJual = 3;
+      idxKet = 4;
+    }
+
+    var existingKeys = {};
+    for (var r = 1; r < values.length; r++) {
+      var existingName = String(values[r][idxNama] || "").trim();
+      if (existingName) {
+        existingKeys[sanitizeNameForMatch(existingName)] = true;
+      }
+    }
+
+    var maxCols = Math.max(5, (values[0] ? values[0].length : 5));
+    var rowsToAppend = [];
+    var currentNo = Math.max(1, sheet.getLastRow());
+
+    for (var j = 0; j < list.length; j++) {
+      var it = list[j];
+      var key = sanitizeNameForMatch(it.namaProduk);
+      if (!key || existingKeys[key]) {
+        skippedCount++;
+        continue;
+      }
+      existingKeys[key] = true;
+
+      var rowData = [];
+      for (var col = 0; col < maxCols; col++) { rowData.push(""); }
+      if (idxNo >= 0) rowData[idxNo] = currentNo++;
+      if (idxNama >= 0) rowData[idxNama] = it.namaProduk;
+      if (idxSatuan >= 0) rowData[idxSatuan] = it.satuan;
+      if (idxHargaJual >= 0) rowData[idxHargaJual] = it.hargaJual;
+      if (idxKet >= 0) rowData[idxKet] = it.catatan;
+      rowsToAppend.push(rowData);
+    }
+
+    if (rowsToAppend.length > 0) {
+      var startRow = sheet.getLastRow() + 1;
+      sheet.getRange(startRow, 1, rowsToAppend.length, maxCols).setValues(rowsToAppend);
+      try {
+        if (idxHargaJual >= 0) {
+          sheet.getRange(startRow, idxHargaJual + 1, rowsToAppend.length, 1).setNumberFormat('"Rp"#,##0');
+        }
+        sheet.autoResizeColumns(1, Math.min(5, maxCols));
+      } catch (err) {}
+      addedCount += rowsToAppend.length;
+    }
+  }
+
+  return {
+    success: true,
+    addedCount: addedCount,
+    skippedCount: skippedCount,
+    message: addedCount > 0
+      ? "Berhasil menambahkan " + addedCount + " produk yang belum ada ke Google Spreadsheet (" + skippedCount + " sudah ada, data lama tetap aman)."
+      : "Semua produk sudah lengkap di Google Spreadsheet."
   };
 }
 
@@ -1782,15 +1949,15 @@ function deleteProductFromSheets(ss, data) {
 
   var sheetsToSearch = [];
   if (targetCat) {
-    var s = ss.getSheetByName(targetCat);
+    var s = findSheetByNameIgnoreCase(ss, targetCat);
     if (s) sheetsToSearch.push(s);
   }
   if (sheetsToSearch.length === 0) {
     var allSheets = ss.getSheets();
     for (var i = 0; i < allSheets.length; i++) {
       var sh = allSheets[i];
-      var n = sh.getName();
-      if (n !== "Penjualan" && n !== "Rekap" && n !== "Summary") {
+      var n = sh.getName().trim().toLowerCase();
+      if (n !== "penjualan" && n !== "rekap" && n !== "summary" && n !== "laporan") {
         sheetsToSearch.push(sh);
       }
     }
@@ -1812,7 +1979,7 @@ function deleteProductFromSheets(ss, data) {
       colMap[String(headerRow[c]).trim().toLowerCase()] = c;
     }
 
-    var idxNama = findColumnIndex(colMap, ["nama produk", "nama barang", "produk", "barang"]);
+    var idxNama = findColumnIndex(colMap, ["nama produk", "nama barang", "produk", "barang", "nama"]);
     if (idxNama < 0) continue;
 
     for (var r = values.length - 1; r >= 1; r--) {
@@ -1851,9 +2018,41 @@ function deleteProductFromSheets(ss, data) {
   }
 }
 
+function findSheetByNameIgnoreCase(ss, targetName) {
+  var direct = ss.getSheetByName(targetName);
+  if (direct) return direct;
+  var lowerTarget = String(targetName || "").trim().toLowerCase();
+  if (!lowerTarget) return null;
+  var allSheets = ss.getSheets();
+  for (var i = 0; i < allSheets.length; i++) {
+    var sName = allSheets[i].getName().trim().toLowerCase();
+    if (sName === lowerTarget) return allSheets[i];
+  }
+  for (var j = 0; j < allSheets.length; j++) {
+    var sName2 = allSheets[j].getName().trim().toLowerCase();
+    if (sName2.indexOf(lowerTarget) >= 0 && sName2 !== "penjualan" && sName2 !== "rekap" && sName2 !== "summary") {
+      return allSheets[j];
+    }
+  }
+  return null;
+}
+
+function normalizeCategoryLabel(raw) {
+  var cat = String(raw || "Lainnya").trim();
+  if (!cat) return "Lainnya";
+  var lower = cat.toLowerCase();
+  if (lower.indexOf("obat") >= 0) return "Obat";
+  if (lower.indexOf("burung") >= 0) return "Burung";
+  if (lower.indexOf("ayam") >= 0) return "Ayam";
+  if (lower.indexOf("kucing") >= 0) return "Kucing";
+  if (lower.indexOf("ikan") >= 0) return "Ikan";
+  return cat.charAt(0).toUpperCase() + cat.slice(1).toLowerCase();
+}
+
 function sanitizeNameForMatch(str) {
   return String(str || "")
     .toLowerCase()
+    .replace(/\bzak\b/g, "karung")
     .replace(/[^a-z0-9]/g, "");
 }
 
